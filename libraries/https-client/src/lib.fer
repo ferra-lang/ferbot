@@ -1,0 +1,2675 @@
+// https-client — HTTPS/HTTP client with streaming bodies and
+// server-sent events, in pure Ferra. FerBot prerequisite
+// library 1 (PLAN.md sections 2.3 and 4): the gateway client
+// needs token streaming over HTTPS with cancellation, which
+// the ecosystem did not have as a reusable client.
+//
+// Built on the ecosystem `tls` package (TLS 1.3) and `dns`
+// package plus std::net. No client code lives in the
+// compiler, and there are no closures in Ferra, so streaming
+// is a pull API: the caller owns the loop and pulls chunks
+// or SSE events one at a time.
+//
+//   let mut client = https_client::new_client();
+//   let mut req = https_client::post_json(
+//       "https://gateway.example/v1/chat/completions", body);
+//   https_client::add_header(&mut req, "authorization",
+//       "Bearer ...")?;
+//   let mut stream = https_client::open(&mut client, &req);
+//   if stream.error.len() > 0 { /* connect/TLS/head failed */ }
+//   loop {
+//       let ev = stream.next_sse_event()?;
+//       if ev.kind == https_client::SSE_EOF { break; }
+//       // ev.event / ev.data / ev.id
+//   }
+//
+// Or buffered: https_client::fetch(&mut client, &req) and
+// the get/post_json convenience wrappers on Client.
+// open() returns the stream directly with an `error` field
+// ("" on success) rather than Result<ResponseStream, _>:
+// Ferra codegen cannot put a struct holding a TcpStream in
+// a Result payload (verified on 4.10.0), the same reason
+// the tls package splits new_stream/connect and FerBrowser
+// returns a response struct with an error field. fetch()
+// can and does return Result<Response, String>.
+//
+// TLS, honestly: the `tls` package is TLS 1.3 only (no
+// TLS 1.2), sends SNI for the URL host, offers ALPN
+// "http/1.1" only (no HTTP/2), and verifies the certificate
+// chain against a caller-supplied CA bundle, the leaf
+// validity window, and the hostname (SAN/CN, wildcards).
+// There is no insecure-skip-verify option. If the client has
+// no explicit CA bundle, the system bundle is loaded from
+// the usual Linux paths; if none exists the request fails
+// instead of falling back to unverified TLS. No OCSP/SCT
+// revocation checking, no client certificates, no session
+// resumption (see the tls package header for its full list).
+// One measured tls-package limit: it rejects chains with
+// more than 3 presented certificates, so e.g.
+// https://example.com/ (4 presented certs, verified
+// 2026-12-16) fails with "tls: unsupported certificate"
+// while https://api.github.com/ succeeds. Raising that cap
+// is a tls-package change, not done here.
+//
+// HTTP, honestly: HTTP/1.1, one request per connection
+// (Connection: close, no keep-alive pool), GET/POST and any
+// other method token, redirects (301/302/303/307/308,
+// relative Location, Authorization/Cookie stripped on
+// cross-host hops), chunked transfer decoding and
+// Content-Length / read-to-EOF framing, interim 1xx heads
+// skipped. No gzip decoding (Accept-Encoding: identity is
+// sent; a gzip body would be returned raw), no proxies, no
+// cookies jar, no HTTP/2, no request-body streaming (the
+// body is one Vec<u8>), no URL userinfo.
+//
+// Cancellation/timeout: a CancelToken (shared AtomicBool)
+// is checked before every read and between chunks/events.
+// A blocked read is bounded by the idle timeout (socket
+// read timeout), so cancellation latency is at most the
+// idle timeout; it cannot interrupt a blocked TLS read
+// sooner, because the tls package loses a partially read
+// record if a short socket timeout fires mid-record, so
+// this client never slices reads for polling. The total
+// timeout is a deadline for the whole exchange. DNS and
+// TCP connect have no timeout control in std::net and use
+// OS defaults.
+
+pub const SSE_EOF: i32 = 0;
+
+pub const SSE_EVENT: i32 = 1;
+
+const MAX_HEAD_BYTES: i32 = 65536;
+
+const MAX_CHUNK_SIZE: i32 = 268435456;
+
+const READ_SIZE: i32 = 16384;
+
+// ---------- small helpers ----------
+
+fn substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn byte_at(s: &str, i: i32) -> i32 {
+    return s[i] as i32;
+}
+
+fn lower_ascii(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = byte_at(s, i);
+        if c >= 65 && c <= 90 {
+            out.push((c + 32) as char);
+        } else {
+            out.push(s[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn trim_ws(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b {
+        let c = byte_at(s, a);
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            a += 1;
+        } else {
+            break;
+        }
+    }
+    while b > a {
+        let c = byte_at(s, b - 1);
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            b -= 1;
+        } else {
+            break;
+        }
+    }
+    return substr(s, a, b);
+}
+
+fn find_sub(s: &str, needle: &str, from: i32) -> i32 {
+    if needle.len() == 0 {
+        return from;
+    }
+    let mut i = from;
+    while i + needle.len() <= s.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if byte_at(s, i + j) != byte_at(needle, j) {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn starts_with(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if byte_at(s, i) != byte_at(prefix, i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn contains_ci(s: &str, needle_lower: &str) -> bool {
+    let hay = lower_ascii(s);
+    return find_sub(&hay, needle_lower, 0) >= 0;
+}
+
+// Parse a non-negative decimal integer; -1 on any junk or
+// overflow past a generous cap.
+fn parse_uint(s: &str) -> i32 {
+    let t = trim_ws(s);
+    if t.len() == 0 || t.len() > 10 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < t.len() {
+        let c = byte_at(&t, i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10i64 + ((c - 48) as i64);
+        if v > 2000000000i64 {
+            return -1;
+        }
+        i += 1;
+    }
+    return v as i32;
+}
+
+fn hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return -1;
+}
+
+fn bytes_to_string(b: &[u8], start: i32, end: i32) -> String {
+    // Byte-preserving: header text is treated as latin-1-ish
+    // bytes in a String, the ecosystem convention.
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(b[i] as char);
+        i += 1;
+    }
+    return out;
+}
+
+fn str_to_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push(byte_at(s, i) as u8);
+        i += 1;
+    }
+    return out;
+}
+
+fn copy_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn append_bytes(dst: &mut Vec<u8>, src: &[u8]) {
+    let mut i = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+// Lossy UTF-8 decode for SSE lines: valid sequences pass
+// through byte-exact, invalid bytes become U+FFFD. A
+// multi-byte sequence split across network chunks is fine
+// because the parser only decodes complete lines.
+fn utf8_lossy(b: &[u8]) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as i32;
+        if c < 128 {
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        let mut need = 0;
+        if c >= 194 && c <= 223 {
+            need = 1;
+        } else if c >= 224 && c <= 239 {
+            need = 2;
+        } else if c >= 240 && c <= 244 {
+            need = 3;
+        }
+        let mut ok = need > 0 && i + need < b.len();
+        if ok {
+            let mut j = 1;
+            while j <= need {
+                let cc = b[i + j] as i32;
+                if cc < 128 || cc > 191 {
+                    ok = false;
+                }
+                j += 1;
+            }
+        }
+        if ok {
+            // Reject overlong forms and surrogates cheaply
+            // via the second byte ranges that matter.
+            let c2 = b[i + 1] as i32;
+            if c == 224 && c2 < 160 {
+                ok = false;
+            }
+            if c == 237 && c2 > 159 {
+                ok = false;
+            }
+            if c == 240 && c2 < 144 {
+                ok = false;
+            }
+            if c == 244 && c2 > 143 {
+                ok = false;
+            }
+        }
+        if ok {
+            let mut j = 0;
+            while j <= need {
+                out.push(b[i + j] as char);
+                j += 1;
+            }
+            i += need + 1;
+        } else {
+            out.push(239 as char);
+            out.push(191 as char);
+            out.push(189 as char);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// ---------- URL ----------
+
+pub struct Url {
+    scheme: String, // "http" or "https", lower-cased
+    host: String, // lower-cased, IPv6 without brackets
+    port: i32, // explicit or scheme default
+    explicit_port: i32, // 1 if the URL spelled the port out
+    path: String, // always starts with '/'
+    query: String, // without '?', "" if none
+    valid: i32,
+    error: String,
+}
+
+fn bad_url(msg: &str) -> Url {
+    return Url {
+        scheme: String::from(""),
+        host: String::from(""),
+        port: 0,
+        explicit_port: 0,
+        path: String::from("/"),
+        query: String::from(""),
+        valid: 0,
+        error: String::from(msg),
+    };
+}
+
+pub fn parse_url(raw: &str) -> Url {
+    let s = trim_ws(raw);
+    let mut i = 0;
+    while i < s.len() {
+        let c = byte_at(&s, i);
+        if c <= 32 || c == 127 {
+            return bad_url("url contains whitespace or control characters");
+        }
+        i += 1;
+    }
+    let sep = find_sub(&s, "://", 0);
+    if sep <= 0 {
+        return bad_url("url must start with http:// or https://");
+    }
+    let scheme = lower_ascii(&substr(&s, 0, sep));
+    if scheme != "http" && scheme != "https" {
+        return bad_url("unsupported url scheme (http/https only)");
+    }
+    let rest = substr(&s, sep + 3, s.len());
+    // Authority ends at the first '/', '?' or '#'.
+    let mut auth_end = rest.len();
+    let mut k = 0;
+    while k < rest.len() {
+        let c = byte_at(&rest, k);
+        if c == 47 || c == 63 || c == 35 {
+            auth_end = k;
+            break;
+        }
+        k += 1;
+    }
+    let authority = substr(&rest, 0, auth_end);
+    if authority.len() == 0 {
+        return bad_url("url has no host");
+    }
+    if find_sub(&authority, "@", 0) >= 0 {
+        return bad_url("url userinfo is not supported; use an Authorization header");
+    }
+    let mut host = String::from("");
+    let mut port = if scheme == "https" {
+        443
+    } else {
+        80
+    };
+    let mut explicit_port = 0;
+    if byte_at(&authority, 0) == 91 {
+        // [IPv6]:port
+        let close = find_sub(&authority, "]", 0);
+        if close <= 1 {
+            return bad_url("bad IPv6 host in url");
+        }
+        host = lower_ascii(&substr(&authority, 1, close));
+        if close + 1 < authority.len() {
+            if byte_at(&authority, close + 1) != 58 {
+                return bad_url("bad authority in url");
+            }
+            let p = parse_uint(&substr(&authority, close + 2, authority.len()));
+            if p <= 0 || p > 65535 {
+                return bad_url("bad port in url");
+            }
+            port = p;
+            explicit_port = 1;
+        }
+    } else {
+        let colon = find_sub(&authority, ":", 0);
+        if colon >= 0 {
+            if find_sub(&authority, ":", colon + 1) >= 0 {
+                return bad_url("IPv6 hosts in urls must use [brackets]");
+            }
+            host = lower_ascii(&substr(&authority, 0, colon));
+            let p = parse_uint(&substr(&authority, colon + 1, authority.len()));
+            if p <= 0 || p > 65535 {
+                return bad_url("bad port in url");
+            }
+            port = p;
+            explicit_port = 1;
+        } else {
+            host = lower_ascii(&authority);
+        }
+    }
+    if host.len() == 0 {
+        return bad_url("url has no host");
+    }
+    // Path/query; fragment is dropped, never sent.
+    let tail = substr(&rest, auth_end, rest.len());
+    let hash = find_sub(&tail, "#", 0);
+    let nofrag = if hash >= 0 {
+        substr(&tail, 0, hash)
+    } else {
+        tail.clone()
+    };
+    let mut path = String::from("/");
+    let mut query = String::from("");
+    if nofrag.len() > 0 {
+        let q = find_sub(&nofrag, "?", 0);
+        if q >= 0 {
+            if q > 0 {
+                path = substr(&nofrag, 0, q);
+            }
+            query = substr(&nofrag, q + 1, nofrag.len());
+        } else {
+            path = nofrag.clone();
+        }
+    }
+    if path.len() == 0 || byte_at(&path, 0) != 47 {
+        path = format!("/{}", path);
+    }
+    return Url {
+        scheme: scheme,
+        host: host,
+        port: port,
+        explicit_port: explicit_port,
+        path: path,
+        query: query,
+        valid: 1,
+        error: String::from(""),
+    };
+}
+
+fn clone_url(u: &Url) -> Url {
+    return Url {
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port: u.port,
+        explicit_port: u.explicit_port,
+        path: u.path.clone(),
+        query: u.query.clone(),
+        valid: u.valid,
+        error: u.error.clone(),
+    };
+}
+
+fn host_header(u: &Url) -> String {
+    let mut h = u.host.clone();
+    if find_sub(&h, ":", 0) >= 0 {
+        h = format!("[{}]", h);
+    }
+    let default_port = if u.scheme == "https" {
+        443
+    } else {
+        80
+    };
+    if u.port != default_port {
+        h = format!("{}:{}", h, u.port);
+    }
+    return h;
+}
+
+pub fn url_to_string(u: &Url) -> String {
+    let mut out = format!("{}://{}{}", u.scheme, host_header(u), u.path);
+    if u.query.len() > 0 {
+        out = format!("{}?{}", out, u.query);
+    }
+    return out;
+}
+
+fn request_target(u: &Url) -> String {
+    if u.query.len() > 0 {
+        return format!("{}?{}", u.path, u.query);
+    }
+    return u.path.clone();
+}
+
+// RFC 3986 dot-segment removal, stack form. Empty segments
+// (double slashes) are preserved except a trailing one
+// implied by a final "." or "..".
+fn remove_dot_segments(path: &str) -> String {
+    let mut segs: Vec<String> = Vec::new();
+    let mut trailing_slash = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        if i == path.len() || byte_at(path, i) == 47 {
+            let seg = substr(path, start, i);
+            if seg == ".." {
+                if segs.len() > 0 {
+                    let _ = segs.remove(segs.len() - 1);
+                }
+                trailing_slash = true;
+            } else if seg == "." {
+                trailing_slash = true;
+            } else if seg.len() == 0 {
+                if i > 0 && i < path.len() {
+                    segs.push(String::from(""));
+                }
+                if i == path.len() && path.len() > 1 {
+                    trailing_slash = true;
+                }
+            } else {
+                segs.push(seg);
+                trailing_slash = false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut out = String::from("");
+    let mut j = 0;
+    while j < segs.len() {
+        out = format!("{}/{}", out, segs[j].clone());
+        j += 1;
+    }
+    if out.len() == 0 {
+        out = String::from("/");
+    } else if trailing_slash {
+        out = format!("{}/", out);
+    }
+    return out;
+}
+
+fn url_with_path_query(base: &Url, path: String, query: String) -> Url {
+    return Url {
+        scheme: base.scheme.clone(),
+        host: base.host.clone(),
+        port: base.port,
+        explicit_port: base.explicit_port,
+        path: path,
+        query: query,
+        valid: 1,
+        error: String::from(""),
+    };
+}
+
+// Resolve a redirect Location against the current URL.
+pub fn resolve_url(base: &Url, location: &str) -> Url {
+    let loc = trim_ws(location);
+    if loc.len() == 0 {
+        return clone_url(base);
+    }
+    if find_sub(&loc, "://", 0) > 0 {
+        return parse_url(&loc);
+    }
+    if starts_with(&loc, "//") {
+        return parse_url(&format!("{}:{}", base.scheme, loc));
+    }
+    if byte_at(&loc, 0) == 35 {
+        return clone_url(base);
+    }
+    let hash = find_sub(&loc, "#", 0);
+    let nofrag = if hash >= 0 {
+        substr(&loc, 0, hash)
+    } else {
+        loc.clone()
+    };
+    let q = find_sub(&nofrag, "?", 0);
+    let loc_path = if q >= 0 {
+        substr(&nofrag, 0, q)
+    } else {
+        nofrag.clone()
+    };
+    let loc_query = if q >= 0 {
+        substr(&nofrag, q + 1, nofrag.len())
+    } else {
+        String::from("")
+    };
+    if byte_at(&loc, 0) == 47 {
+        return url_with_path_query(
+            base,
+            remove_dot_segments(&loc_path),
+            loc_query.clone(),
+        );
+    }
+    if byte_at(&loc, 0) == 63 {
+        return url_with_path_query(base, base.path.clone(), loc_query.clone());
+    }
+    // Relative path: merge into the base path's directory.
+    let base_path = base.path.clone();
+    let mut dir_end = 0;
+    let mut i = 0;
+    while i < base_path.len() {
+        if byte_at(&base_path, i) == 47 {
+            dir_end = i;
+        }
+        i += 1;
+    }
+    let merged = format!("{}/{}", substr(&base_path, 0, dir_end), loc_path);
+    return url_with_path_query(base, remove_dot_segments(&merged), loc_query);
+}
+
+// ---------- cancellation ----------
+
+// A shareable cancellation flag. Copying it (it wraps an
+// AtomicBool, which is Copy/Send/Sync) shares the same
+// flag, so one copy can live in the Client while another
+// is held by whoever decides to cancel — including another
+// thread, since a bare AtomicBool can cross spawn while a
+// struct cannot. Cancellation is observed before every
+// read and between chunks/events; a blocked read is
+// bounded by the idle timeout (see the header note).
+pub struct CancelToken {
+    flag: AtomicBool,
+}
+
+pub fn new_cancel_token() -> CancelToken {
+    return CancelToken {
+        flag: std::sync::atomic::AtomicBool::new(false),
+    };
+}
+
+pub fn cancel_token_clone(t: &CancelToken) -> CancelToken {
+    return CancelToken { flag: t.flag };
+}
+
+pub fn cancel(t: &CancelToken) {
+    t.flag.store(true);
+}
+
+pub fn is_cancelled(t: &CancelToken) -> bool {
+    return t.flag.load();
+}
+
+// ---------- request / client / response ----------
+
+pub struct Request {
+    method: String,
+    url: String,
+    header_names: Vec<String>, // lower-cased
+    header_values: Vec<String>,
+    body: Vec<u8>,
+}
+
+pub fn new_request(method: &str, url: &str) -> Request {
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    let body: Vec<u8> = Vec::new();
+    return Request {
+        method: method.to_uppercase(),
+        url: String::from(url),
+        header_names: names,
+        header_values: values,
+        body: body,
+    };
+}
+
+pub fn get_request(url: &str) -> Request {
+    return new_request("GET", url);
+}
+
+pub fn post_request(url: &str, body: Vec<u8>) -> Request {
+    let mut req = new_request("POST", url);
+    req.body = body;
+    return req;
+}
+
+// POST with a JSON body string and Content-Type set. The
+// caller builds the JSON (the ecosystem `json` package, or
+// by hand); this client does not depend on a JSON library.
+pub fn post_json_request(url: &str, body: &str) -> Request {
+    let mut req = new_request("POST", url);
+    req.body = str_to_bytes(body);
+    let _ = add_header(&mut req, "content-type", "application/json");
+    let _ = add_header(&mut req, "accept", "application/json");
+    return req;
+}
+
+fn valid_header_name(name: &str) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        let c = byte_at(name, i);
+        let ok = (c >= 33 && c <= 126) && c != 40 && c != 41 && c != 60 && c != 62 && c != 64 && c != 44 && c != 59 && c != 58 && c != 92 && c != 34 && c != 47 && c != 91 && c != 93 && c != 63 && c != 61 && c != 123 && c != 125;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Add (or replace) a request header. Names are stored
+// lower-cased. CR/LF in a name or value is rejected, so a
+// header value can never smuggle extra request lines.
+// Host/Content-Length/Connection/Accept-Encoding are owned
+// by the client and rejected here.
+pub fn add_header(req: &mut Request, name: &str, value: &str) -> Result<(), String> {
+    let lname = lower_ascii(&trim_ws(name));
+    if !valid_header_name(&lname) {
+        return Err(format!("invalid header name: {}", name));
+    }
+    if lname == "host" || lname == "content-length" || lname == "connection" || lname == "accept-encoding" || lname == "transfer-encoding" {
+        return Err(format!("header is managed by the client: {}", lname));
+    }
+    let mut i = 0;
+    while i < value.len() {
+        let c = byte_at(value, i);
+        if c == 13 || c == 10 || c == 0 {
+            return Err(format!("invalid header value for {}", lname));
+        }
+        i += 1;
+    }
+    let v = trim_ws(value);
+    let mut j = 0;
+    while j < req.header_names.len() {
+        if req.header_names[j].clone() == lname {
+            req.header_values[j] = v.clone();
+            return Ok(());
+        }
+        j += 1;
+    }
+    req.header_names.push(lname);
+    req.header_values.push(v);
+    return Ok(());
+}
+
+pub fn remove_header(req: &mut Request, name: &str) {
+    let lname = lower_ascii(&trim_ws(name));
+    let mut i = 0;
+    while i < req.header_names.len() {
+        if req.header_names[i].clone() == lname {
+            let _ = req.header_names.remove(i);
+            let _ = req.header_values.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub struct Client {
+    ca_pem: String, // "" = load the system bundle lazily
+    ca_loaded: i32,
+    user_agent: String,
+    follow_redirects: i32,
+    max_redirects: i32,
+    total_timeout_ms: i32, // whole exchange; 0 = none
+    idle_timeout_ms: i32, // per-read socket timeout; 0 = none
+    max_body_bytes: i32, // fetch() cap; <= 0 = unlimited
+    cancel: CancelToken,
+}
+
+pub fn new_client() -> Client {
+    return Client {
+        ca_pem: String::from(""),
+        ca_loaded: 0,
+        user_agent: String::from("ferra-https-client/0.1.0"),
+        follow_redirects: 1,
+        max_redirects: 10,
+        total_timeout_ms: 0,
+        idle_timeout_ms: 30000,
+        max_body_bytes: 16777216,
+        cancel: new_cancel_token(),
+    };
+}
+
+// Buffered response returned by fetch().
+pub struct Response {
+    status: i32,
+    reason: String,
+    header_names: Vec<String>, // lower-cased, wire order
+    header_values: Vec<String>,
+    body: Vec<u8>,
+    final_url: String,
+    redirects: i32,
+    alpn: String, // negotiated ALPN, "" for plain HTTP/none
+    tls_used: i32,
+}
+
+pub fn response_header(resp: &Response, name: &str) -> String {
+    let lname = lower_ascii(name);
+    let mut i = 0;
+    while i < resp.header_names.len() {
+        if resp.header_names[i].clone() == lname {
+            return resp.header_values[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+pub fn response_body_string(resp: &Response) -> String {
+    return utf8_lossy(&resp.body);
+}
+
+fn header_value(names: &Vec<String>, values: &Vec<String>, name: &str) -> String {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].clone() == name {
+            return values[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// ---------- chunked transfer decoding (incremental) ----------
+
+// Feed wire bytes in any split (including one byte at a
+// time, splits inside the size line, chunk extensions,
+// trailers); pull decoded bytes with take_ready(). Pure:
+// no sockets, so it is unit-testable without a server.
+pub struct ChunkedDecoder {
+    state: i32, // 0 size line, 1 data, 2 data CRLF, 3 trailers, 4 done
+    buf: Vec<u8>,
+    pos: i32,
+    remaining: i32, // bytes left in the current chunk
+    ready: Vec<u8>,
+    trailer_names: Vec<String>,
+    trailer_values: Vec<String>,
+    trailer_bytes: i32,
+}
+
+pub fn new_chunked_decoder() -> ChunkedDecoder {
+    let buf: Vec<u8> = Vec::new();
+    let ready: Vec<u8> = Vec::new();
+    let tn: Vec<String> = Vec::new();
+    let tv: Vec<String> = Vec::new();
+    return ChunkedDecoder {
+        state: 0,
+        buf: buf,
+        pos: 0,
+        remaining: 0,
+        ready: ready,
+        trailer_names: tn,
+        trailer_values: tv,
+        trailer_bytes: 0,
+    };
+}
+
+fn decoder_compact(d: &mut ChunkedDecoder) {
+    if d.pos == 0 {
+        return;
+    }
+    let mut nb: Vec<u8> = Vec::new();
+    let mut i = d.pos;
+    while i < d.buf.len() {
+        nb.push(d.buf[i]);
+        i += 1;
+    }
+    d.buf = nb;
+    d.pos = 0;
+}
+
+// Index of the '\n' ending the line at d.pos, or -1.
+fn decoder_line_end(d: &mut ChunkedDecoder) -> i32 {
+    let mut i = d.pos;
+    while i < d.buf.len() {
+        if (d.buf[i] as i32) == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn chunked_feed(d: &mut ChunkedDecoder, data: &[u8]) -> Result<(), String> {
+    if d.state == 4 {
+        // Bytes after the terminal chunk belong to the next
+        // response on a keep-alive connection; this client
+        // closes per request, so they are simply ignored.
+        return Ok(());
+    }
+    {
+        let mut ai = 0;
+        while ai < data.len() {
+            d.buf.push(data[ai]);
+            ai += 1;
+        }
+    }
+    loop {
+        if d.state == 0 {
+            let eol = decoder_line_end(&mut *d);
+            if eol < 0 {
+                if d.buf.len() - d.pos > 128 {
+                    return Err(String::from("chunk size line too long"));
+                }
+                break;
+            }
+            let mut line_end = eol;
+            if line_end > d.pos && (d.buf[line_end - 1] as i32) == 13 {
+                line_end -= 1;
+            }
+            // Hex size, then optional ";extensions".
+            let mut size: i64 = 0;
+            let mut digits = 0;
+            let mut i = d.pos;
+            while i < line_end {
+                let c = d.buf[i] as i32;
+                if c == 59 {
+                    break;
+                }
+                let v = hex_val(c);
+                if v < 0 {
+                    if c == 32 || c == 9 {
+                        i += 1;
+                        continue;
+                    }
+                    return Err(String::from("invalid chunk size"));
+                }
+                size = size * 16i64 + (v as i64);
+                if size > (MAX_CHUNK_SIZE as i64) {
+                    return Err(String::from("chunk too large"));
+                }
+                digits += 1;
+                i += 1;
+            }
+            if digits == 0 {
+                return Err(String::from("invalid chunk size"));
+            }
+            d.pos = eol + 1;
+            if size == 0 {
+                d.state = 3;
+            } else {
+                d.remaining = size as i32;
+                d.state = 1;
+            }
+        } else if d.state == 1 {
+            let avail = d.buf.len() - d.pos;
+            if avail == 0 {
+                break;
+            }
+            let take = if avail < d.remaining {
+                avail
+            } else {
+                d.remaining
+            };
+            let mut i = 0;
+            while i < take {
+                d.ready.push(d.buf[d.pos + i]);
+                i += 1;
+            }
+            d.pos += take;
+            d.remaining -= take;
+            if d.remaining == 0 {
+                d.state = 2;
+            }
+        } else if d.state == 2 {
+            // CRLF (or bare LF) after chunk data; it may be
+            // split across feeds, so wait for the '\n'.
+            let eol = decoder_line_end(&mut *d);
+            if eol < 0 {
+                if d.buf.len() - d.pos > 2 {
+                    return Err(String::from("invalid chunk terminator"));
+                }
+                break;
+            }
+            let mut line_end = eol;
+            if line_end > d.pos && (d.buf[line_end - 1] as i32) == 13 {
+                line_end -= 1;
+            }
+            if line_end != d.pos {
+                return Err(String::from("invalid chunk terminator"));
+            }
+            d.pos = eol + 1;
+            d.state = 0;
+        } else if d.state == 3 {
+            let eol = decoder_line_end(&mut *d);
+            if eol < 0 {
+                if d.buf.len() - d.pos + d.trailer_bytes > MAX_HEAD_BYTES {
+                    return Err(String::from("chunk trailers too large"));
+                }
+                break;
+            }
+            let mut line_end = eol;
+            if line_end > d.pos && (d.buf[line_end - 1] as i32) == 13 {
+                line_end -= 1;
+            }
+            d.trailer_bytes += eol + 1 - d.pos;
+            if d.trailer_bytes > MAX_HEAD_BYTES {
+                return Err(String::from("chunk trailers too large"));
+            }
+            if line_end == d.pos {
+                d.pos = eol + 1;
+                d.state = 4;
+                break;
+            }
+            let line = bytes_to_string(&d.buf, d.pos, line_end);
+            let colon = find_sub(&line, ":", 0);
+            if colon > 0 {
+                d.trailer_names.push(lower_ascii(&trim_ws(&substr(&line, 0, colon))));
+                d.trailer_values.push(trim_ws(&substr(&line, colon + 1, line.len())));
+            }
+            d.pos = eol + 1;
+        } else {
+            break;
+        }
+    }
+    decoder_compact(&mut *d);
+    return Ok(());
+}
+
+pub fn chunked_take_ready(d: &mut ChunkedDecoder) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < d.ready.len() {
+        out.push(d.ready[i]);
+        i += 1;
+    }
+    d.ready.clear();
+    return out;
+}
+
+pub fn chunked_is_done(d: &ChunkedDecoder) -> bool {
+    return d.state == 4;
+}
+
+// Call at transport EOF: Ok only if the terminal chunk and
+// trailers completed.
+pub fn chunked_finish(d: &ChunkedDecoder) -> Result<(), String> {
+    if d.state == 4 {
+        return Ok(());
+    }
+    return Err(String::from("truncated chunked body"));
+}
+
+// ---------- server-sent events (incremental) ----------
+
+pub struct SseEvent {
+    kind: i32, // SSE_EVENT or SSE_EOF
+    event: String, // "" means the default "message" type
+    data: String,
+    id: String, // last event id in effect ("" if none)
+    retry_ms: i32, // server retry hint from this block, -1 if none
+}
+
+fn eof_event() -> SseEvent {
+    return SseEvent {
+        kind: SSE_EOF,
+        event: String::from(""),
+        data: String::from(""),
+        id: String::from(""),
+        retry_ms: -1,
+    };
+}
+
+// Incremental SSE parser (WHATWG event-stream format).
+// Feed decoded body bytes in any split — including inside
+// a line, between CR and LF, and inside a multi-byte UTF-8
+// sequence (lines are decoded only once complete, lossily).
+// Pull dispatched events with sse_next(); kind == SSE_EOF
+// there means "no complete event queued yet", not end of
+// stream. At transport EOF call sse_finish(): a pending
+// partial line/event is discarded, per spec.
+pub struct SseParser {
+    buf: Vec<u8>,
+    pos: i32,
+    started: i32, // BOM check done
+    data_lines: Vec<String>,
+    cur_event: String,
+    cur_id: String,
+    cur_retry: i32,
+    last_id: String,
+    q_events: Vec<String>,
+    q_datas: Vec<String>,
+    q_ids: Vec<String>,
+    q_retries: Vec<i32>,
+}
+
+pub fn new_sse_parser() -> SseParser {
+    let buf: Vec<u8> = Vec::new();
+    let dl: Vec<String> = Vec::new();
+    let qe: Vec<String> = Vec::new();
+    let qd: Vec<String> = Vec::new();
+    let qi: Vec<String> = Vec::new();
+    let qr: Vec<i32> = Vec::new();
+    return SseParser {
+        buf: buf,
+        pos: 0,
+        started: 0,
+        data_lines: dl,
+        cur_event: String::from(""),
+        cur_id: String::from(""),
+        cur_retry: -1,
+        last_id: String::from(""),
+        q_events: qe,
+        q_datas: qd,
+        q_ids: qi,
+        q_retries: qr,
+    };
+}
+
+fn sse_dispatch(p: &mut SseParser) {
+    if p.data_lines.len() == 0 {
+        // Blank line with no data: reset the event type and
+        // retry hint, keep the id (spec dispatch steps).
+        p.cur_event = String::from("");
+        p.cur_retry = -1;
+        return;
+    }
+    let mut data = String::from("");
+    let mut i = 0;
+    while i < p.data_lines.len() {
+        if i > 0 {
+            data = format!("{}\n", data);
+        }
+        data = format!("{}{}", data, p.data_lines[i].clone());
+        i += 1;
+    }
+    p.data_lines.clear();
+    if p.cur_id.len() > 0 {
+        p.last_id = p.cur_id.clone();
+    }
+    p.q_events.push(p.cur_event.clone());
+    p.q_datas.push(data);
+    p.q_ids.push(p.last_id.clone());
+    p.q_retries.push(p.cur_retry);
+    p.cur_event = String::from("");
+    p.cur_id = String::from("");
+    p.cur_retry = -1;
+}
+
+fn sse_line(p: &mut SseParser, line: String) {
+    if line.len() == 0 {
+        sse_dispatch(&mut *p);
+        return;
+    }
+    if byte_at(&line, 0) == 58 {
+        return; // comment / heartbeat
+    }
+    let colon = find_sub(&line, ":", 0);
+    let mut field = line.clone();
+    let mut value = String::from("");
+    if colon >= 0 {
+        field = substr(&line, 0, colon);
+        value = substr(&line, colon + 1, line.len());
+        if value.len() > 0 && byte_at(&value, 0) == 32 {
+            value = substr(&value, 1, value.len());
+        }
+    }
+    if field == "data" {
+        p.data_lines.push(value);
+    } else if field == "event" {
+        p.cur_event = value;
+    } else if field == "id" {
+        let mut has_nul = false;
+        let mut ni = 0;
+        while ni < value.len() {
+            if byte_at(&value, ni) == 0 {
+                has_nul = true;
+            }
+            ni += 1;
+        }
+        if !has_nul {
+            p.cur_id = value;
+        }
+    } else if field == "retry" {
+        let v = parse_uint(&value);
+        if v >= 0 {
+            p.cur_retry = v;
+        }
+    }
+    // Unknown fields are ignored, per spec.
+}
+
+pub fn sse_feed(p: &mut SseParser, data: &[u8]) {
+    {
+        let mut ai = 0;
+        while ai < data.len() {
+            p.buf.push(data[ai]);
+            ai += 1;
+        }
+    }
+    if p.started == 0 {
+        // Strip one leading UTF-8 BOM, even if split.
+        if p.buf.len() - p.pos < 3 {
+            // Wait to decide unless the prefix already
+            // rules a BOM out.
+            let avail = p.buf.len() - p.pos;
+            let mut could = true;
+            if avail > 0 && (p.buf[p.pos] as i32) != 239 {
+                could = false;
+            }
+            if avail > 1 && (p.buf[p.pos + 1] as i32) != 187 {
+                could = false;
+            }
+            if could {
+                return;
+            }
+            p.started = 1;
+        } else {
+            if (p.buf[p.pos] as i32) == 239 && (p.buf[p.pos + 1] as i32) == 187 && (p.buf[p.pos + 2] as i32) == 191 {
+                p.pos += 3;
+            }
+            p.started = 1;
+        }
+    }
+    loop {
+        // Find a complete line. CR, LF and CRLF all end a
+        // line; a trailing CR is held until the next byte
+        // arrives so a split CRLF is not read as two lines.
+        let mut i = p.pos;
+        let mut line_end = -1; // exclusive
+        let mut next_pos = -1;
+        while i < p.buf.len() {
+            let c = p.buf[i] as i32;
+            if c == 10 {
+                line_end = i;
+                next_pos = i + 1;
+                break;
+            }
+            if c == 13 {
+                if i + 1 >= p.buf.len() {
+                    break; // hold the CR
+                }
+                line_end = i;
+                next_pos = if (p.buf[i + 1] as i32) == 10 {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                break;
+            }
+            i += 1;
+        }
+        if line_end < 0 {
+            break;
+        }
+        let mut line_bytes: Vec<u8> = Vec::new();
+        let mut j = p.pos;
+        while j < line_end {
+            line_bytes.push(p.buf[j]);
+            j += 1;
+        }
+        p.pos = next_pos;
+        let line = utf8_lossy(&line_bytes);
+        sse_line(&mut *p, line);
+    }
+    // Compact consumed bytes.
+    if p.pos > 0 {
+        let mut nb: Vec<u8> = Vec::new();
+        let mut i = p.pos;
+        while i < p.buf.len() {
+            nb.push(p.buf[i]);
+            i += 1;
+        }
+        p.buf = nb;
+        p.pos = 0;
+    }
+}
+
+// Next queued event, or kind == SSE_EOF if none is complete
+// yet. (On a live ResponseStream, next_sse_event() blocks for
+// more bytes instead; SSE_EOF there means the stream ended.)
+pub fn sse_next(p: &mut SseParser) -> SseEvent {
+    if p.q_datas.len() == 0 {
+        return eof_event();
+    }
+    let ev = p.q_events.remove(0);
+    let data = p.q_datas.remove(0);
+    let id = p.q_ids.remove(0);
+    let retry = p.q_retries.remove(0);
+    return SseEvent {
+        kind: SSE_EVENT,
+        event: ev,
+        data: data,
+        id: id,
+        retry_ms: retry,
+    };
+}
+
+pub fn sse_finish(p: &mut SseParser) {
+    // Spec: an incomplete line/event at EOF is discarded.
+    // Already-dispatched events stay queued for sse_next().
+    p.buf.clear();
+    p.pos = 0;
+    p.data_lines.clear();
+    p.cur_event = String::from("");
+    p.cur_id = String::from("");
+    p.cur_retry = -1;
+}
+
+// ---------- response stream (pull API) ----------
+
+// A live response. Pull decoded body bytes with
+// next_body_chunk() (empty Vec = end of body) or SSE events
+// with next_sse_event() (kind == SSE_EOF = stream ended).
+// Fields below `error` are internal state, not API.
+//
+// Transport shape: both a TcpStream and a tls::TlsStream
+// are always present because Ferra cannot match an enum
+// variant holding a socket by reference (matching copies
+// the handle and drop closes the fd — verified on 4.10.0).
+// For plain HTTP, `plain` is the connection and
+// `tls_stream` wraps a dup() clone that is never
+// handshaken; for HTTPS, `tls_stream` is the connection
+// and `plain` is a dup() clone sharing the socket, used
+// for read/write timeouts and shutdown-based cancel.
+pub struct ResponseStream {
+    status: i32,
+    reason: String,
+    header_names: Vec<String>,
+    header_values: Vec<String>,
+    final_url: String,
+    redirects: i32,
+    alpn: String,
+    tls_used: i32,
+    error: String, // "" on success; status is 0 on failure
+    // internal state
+    kind: i32, // 0 plain, 1 tls
+    plain: TcpStream,
+    tls_stream: tls::TlsStream,
+    buf: Vec<u8>,
+    buf_pos: i32,
+    framing: i32, // 0 content-length, 1 chunked, 2 to-EOF, 3 none
+    remaining: i32,
+    decoder: ChunkedDecoder,
+    ready: Vec<u8>,
+    eof: i32,
+    sse: SseParser,
+    cancel: CancelToken,
+    start_nanos: i64,
+    total_timeout_ms: i32,
+    idle_timeout_ms: i32,
+    closed: i32,
+}
+
+fn make_stream(
+    kind: i32,
+    plain: TcpStream,
+    tls_stream: tls::TlsStream,
+    cancel: CancelToken,
+    start_nanos: i64,
+    total_timeout_ms: i32,
+    idle_timeout_ms: i32,
+) -> ResponseStream {
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    let buf: Vec<u8> = Vec::new();
+    let ready: Vec<u8> = Vec::new();
+    return ResponseStream {
+        status: 0,
+        reason: String::from(""),
+        header_names: names,
+        header_values: values,
+        final_url: String::from(""),
+        redirects: 0,
+        alpn: String::from(""),
+        tls_used: kind,
+        error: String::from(""),
+        kind: kind,
+        plain: plain,
+        tls_stream: tls_stream,
+        buf: buf,
+        buf_pos: 0,
+        framing: 3,
+        remaining: 0,
+        decoder: new_chunked_decoder(),
+        ready: ready,
+        eof: 0,
+        sse: new_sse_parser(),
+        cancel: cancel,
+        start_nanos: start_nanos,
+        total_timeout_ms: total_timeout_ms,
+        idle_timeout_ms: idle_timeout_ms,
+        closed: 0,
+    };
+}
+
+// An error stream still needs socket fields (see the
+// transport note above), so fabricate a loopback pair.
+// This only runs when open() failed before connecting;
+// loopback bind/connect/accept failing means the host
+// network stack is broken, hence the assert.
+fn error_stream(msg: String, final_url: String, redirects: i32) -> ResponseStream {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "loopback unavailable for error stream: {}", e);
+            return error_stream(msg.clone(), final_url.clone(), redirects);
+        },
+    };
+    let addr = match listener.local_addr() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "loopback unavailable for error stream: {}", e);
+            return error_stream(msg.clone(), final_url.clone(), redirects);
+        },
+    };
+    let client = match std::net::TcpStream::connect(&addr) {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "loopback unavailable for error stream: {}", e);
+            return error_stream(msg.clone(), final_url.clone(), redirects);
+        },
+    };
+    let server = match listener.accept() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "loopback unavailable for error stream: {}", e);
+            return error_stream(msg.clone(), final_url.clone(), redirects);
+        },
+    };
+    let mut s = make_stream(
+        0,
+        client,
+        tls::new_stream(server),
+        new_cancel_token(),
+        std::time::monotonic_nanos(),
+        0,
+        0,
+    );
+    s.error = msg;
+    s.final_url = final_url;
+    s.redirects = redirects;
+    s.eof = 1;
+    s.closed = 1;
+    return s;
+}
+
+fn stream_deadline_exceeded(s: &mut ResponseStream) -> bool {
+    if s.total_timeout_ms <= 0 {
+        return false;
+    }
+    return std::time::elapsed_millis(s.start_nanos) >= (s.total_timeout_ms as i64);
+}
+
+// One transport read. Empty Vec = EOF. Applies cancel,
+// total deadline and idle timeout (socket read timeout on
+// the shared socket, so it bounds TLS reads too).
+fn stream_read_transport(s: &mut ResponseStream) -> Result<Vec<u8>, String> {
+    if is_cancelled(&s.cancel) {
+        return Err(String::from("cancelled"));
+    }
+    if stream_deadline_exceeded(&mut *s) {
+        return Err(String::from("request timed out"));
+    }
+    let mut timeout = s.idle_timeout_ms;
+    if s.total_timeout_ms > 0 {
+        let elapsed = std::time::elapsed_millis(s.start_nanos) as i32;
+        let remaining = s.total_timeout_ms - elapsed;
+        if remaining <= 0 {
+            return Err(String::from("request timed out"));
+        }
+        if timeout <= 0 || remaining < timeout {
+            timeout = remaining;
+        }
+    }
+    let _ = s.plain.set_read_timeout(timeout);
+    let result = if s.kind == 1 {
+        // The tls package truncates a record fragment to
+        // `max` and discards the rest, so always ask for
+        // more than a maximum-size record.
+        s.tls_stream.read(65536)
+    } else {
+        s.plain.read_up_to(READ_SIZE)
+    };
+    match result {
+        Ok(v) => return Ok(v),
+        Err(e) => {
+            if e == "timed out" {
+                if is_cancelled(&s.cancel) {
+                    return Err(String::from("cancelled"));
+                }
+                if stream_deadline_exceeded(&mut *s) {
+                    return Err(String::from("request timed out"));
+                }
+                return Err(String::from("read timed out (idle)"));
+            }
+            return Err(e);
+        },
+    }
+}
+
+fn stream_write(s: &mut ResponseStream, wire: &[u8]) -> Result<(), String> {
+    let owned = copy_bytes(wire);
+    if s.kind == 1 {
+        return s.tls_stream.write(&owned);
+    }
+    return s.plain.write_all(&owned);
+}
+
+fn stream_feed_framing(s: &mut ResponseStream, data_in: &[u8]) -> Result<(), String> {
+    // A &[u8] parameter cannot be passed onward more than
+    // once, so work on an owned copy.
+    let data = copy_bytes(data_in);
+    if s.framing == 1 {
+        chunked_feed(&mut s.decoder, &data)?;
+        let decoded = chunked_take_ready(&mut s.decoder);
+        {
+            let mut ai = 0;
+            while ai < decoded.len() {
+                s.ready.push(decoded[ai]);
+                ai += 1;
+            }
+        }
+        if chunked_is_done(&s.decoder) {
+            s.eof = 1;
+        }
+        return Ok(());
+    }
+    if s.framing == 0 {
+        let take = if data.len() < s.remaining {
+            data.len()
+        } else {
+            s.remaining
+        };
+        let mut i = 0;
+        while i < take {
+            s.ready.push(data[i]);
+            i += 1;
+        }
+        s.remaining -= take;
+        if s.remaining == 0 {
+            s.eof = 1;
+        }
+        return Ok(());
+    }
+    if s.framing == 2 {
+        {
+            let mut ai = 0;
+            while ai < data.len() {
+                s.ready.push(data[ai]);
+                ai += 1;
+            }
+        }
+        return Ok(());
+    }
+    return Ok(());
+}
+
+pub impl ResponseStream {
+    pub fn response_header(&self, name: &str) -> String {
+        return header_value(&self.header_names, &self.header_values, &lower_ascii(name));
+    }
+
+    // Next decoded body chunk; empty Vec means end of body.
+    // Chunk boundaries follow the wire (TLS records /
+    // chunked chunks / socket reads), not message framing:
+    // use next_sse_event() for SSE, or accumulate.
+    pub fn next_body_chunk(&mut self) -> Result<Vec<u8>, String> {
+        if self.error.len() > 0 {
+            return Err(self.error.clone());
+        }
+        loop {
+            if self.ready.len() > 0 {
+                let mut out: Vec<u8> = Vec::new();
+                let mut i = 0;
+                while i < self.ready.len() {
+                    out.push(self.ready[i]);
+                    i += 1;
+                }
+                self.ready.clear();
+                return Ok(out);
+            }
+            if self.eof == 1 || self.framing == 3 {
+                self.eof = 1;
+                let empty: Vec<u8> = Vec::new();
+                return Ok(empty);
+            }
+            if self.buf_pos < self.buf.len() {
+                let mut pending: Vec<u8> = Vec::new();
+                let mut i = self.buf_pos;
+                while i < self.buf.len() {
+                    pending.push(self.buf[i]);
+                    i += 1;
+                }
+                self.buf.clear();
+                self.buf_pos = 0;
+                stream_feed_framing(&mut *self, &pending)?;
+                continue;
+            }
+            let data = stream_read_transport(&mut *self)?;
+            if data.len() == 0 {
+                if self.framing == 1 {
+                    chunked_finish(&self.decoder)?;
+                }
+                if self.framing == 0 && self.remaining > 0 {
+                    return Err(String::from("truncated body (content-length)"));
+                }
+                self.eof = 1;
+                continue;
+            }
+            stream_feed_framing(&mut *self, &data)?;
+        }
+    }
+
+    // Drain the whole body. max_bytes <= 0 means unlimited;
+    // exceeding a positive cap is an error, not truncation.
+    pub fn read_body_all(&mut self, max_bytes: i32) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let chunk = self.next_body_chunk()?;
+            if chunk.len() == 0 {
+                break;
+            }
+            if max_bytes > 0 && out.len() + chunk.len() > max_bytes {
+                return Err(String::from("response body too large"));
+            }
+            append_bytes(&mut out, &chunk);
+        }
+        return Ok(out);
+    }
+
+    // Next SSE event, blocking for more body bytes as
+    // needed. kind == SSE_EOF means the body ended (a
+    // pending partial event is discarded, per spec).
+    pub fn next_sse_event(&mut self) -> Result<SseEvent, String> {
+        loop {
+            let ev = sse_next(&mut self.sse);
+            if ev.kind == SSE_EVENT {
+                return Ok(ev);
+            }
+            let chunk = self.next_body_chunk()?;
+            if chunk.len() == 0 {
+                sse_finish(&mut self.sse);
+                return Ok(sse_next(&mut self.sse));
+            }
+            sse_feed(&mut self.sse, &chunk);
+        }
+    }
+
+    // Cancel this stream: sets the shared token and shuts
+    // the socket down. From another thread, cancel via the
+    // token instead (latency bounded by the idle timeout).
+    pub fn cancel_stream(&mut self) {
+        cancel(&self.cancel);
+        let _ = self.plain.shutdown(2);
+    }
+
+    pub fn close_stream(&mut self) {
+        if self.closed == 1 {
+            return;
+        }
+        self.closed = 1;
+        self.eof = 1;
+        if self.kind == 1 {
+            let _ = self.tls_stream.close();
+        }
+        let _ = self.plain.shutdown(2);
+    }
+
+    pub fn stream_eof(&self) -> bool {
+        return self.eof == 1 && self.ready.len() == 0;
+    }
+}
+
+// ---------- response head ----------
+
+// (head_end, next_pos) for the first blank line at/after
+// pos, or (-1, -1). Handles CRLF, LF and mixed endings.
+fn find_head_end(buf: &[u8], pos: i32) -> (i32, i32) {
+    let mut i = pos;
+    while i < buf.len() {
+        let c = buf[i] as i32;
+        if c == 10 {
+            // "\n\n" or "\n\r\n"
+            if i + 1 < buf.len() && (buf[i + 1] as i32) == 10 {
+                return (i, i + 2);
+            }
+            if i + 2 < buf.len() && (buf[i + 1] as i32) == 13 && (buf[i + 2] as i32) == 10 {
+                return (i, i + 3);
+            }
+        }
+        if c == 13 && i + 3 < buf.len() && (buf[i + 1] as i32) == 10 && (buf[i + 2] as i32) == 13 && (buf[i + 3] as i32) == 10 {
+            return (i, i + 4);
+        }
+        i += 1;
+    }
+    return (-1, -1);
+}
+
+fn parse_head(s: &mut ResponseStream, head: String) -> Result<(), String> {
+    s.header_names.clear();
+    s.header_values.clear();
+    let mut start = 0;
+    let mut line_no = 0;
+    let mut i = 0;
+    while i <= head.len() {
+        if i == head.len() || byte_at(&head, i) == 10 {
+            let mut line = substr(&head, start, i);
+            if line.len() > 0 && byte_at(&line, line.len() - 1) == 13 {
+                line = substr(&line, 0, line.len() - 1);
+            }
+            start = i + 1;
+            if line_no == 0 {
+                // HTTP/1.1 200 OK
+                if !starts_with(&line, "HTTP/") {
+                    return Err(format!("bad response status line: {}", line));
+                }
+                let sp1 = find_sub(&line, " ", 0);
+                if sp1 < 0 {
+                    return Err(format!("bad response status line: {}", line));
+                }
+                let rest = substr(&line, sp1 + 1, line.len());
+                let sp2 = find_sub(&rest, " ", 0);
+                let code = if sp2 >= 0 {
+                    substr(&rest, 0, sp2)
+                } else {
+                    rest.clone()
+                };
+                let status = parse_uint(&code);
+                if status < 100 || status > 999 {
+                    return Err(format!("bad response status code: {}", code));
+                }
+                s.status = status;
+                s.reason = if sp2 >= 0 {
+                    substr(&rest, sp2 + 1, rest.len())
+                } else {
+                    String::from("")
+                };
+            } else if line.len() > 0 {
+                let c0 = byte_at(&line, 0);
+                if (c0 == 32 || c0 == 9) && s.header_values.len() > 0 {
+                    // obs-fold continuation
+                    let last = s.header_values.len() - 1;
+                    let merged = format!("{} {}", s.header_values[last].clone(), trim_ws(&line));
+                    s.header_values[last] = merged;
+                } else {
+                    let colon = find_sub(&line, ":", 0);
+                    if colon <= 0 {
+                        return Err(format!("bad response header line: {}", line));
+                    }
+                    s.header_names.push(lower_ascii(&trim_ws(&substr(&line, 0, colon))));
+                    s.header_values.push(trim_ws(&substr(&line, colon + 1, line.len())));
+                }
+            }
+            line_no += 1;
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// Read response heads until a final (non-1xx) one. Interim
+// 100/103 heads are discarded; 101 is an error (no upgrade
+// support). Leftover bytes stay in s.buf for body framing.
+fn read_head(s: &mut ResponseStream) -> Result<(), String> {
+    let mut interim = 0;
+    loop {
+        loop {
+            let (head_end, next_pos) = find_head_end(&s.buf, s.buf_pos);
+            if head_end >= 0 {
+                let head = bytes_to_string(&s.buf, s.buf_pos, head_end);
+                s.buf_pos = next_pos;
+                parse_head(&mut *s, head)?;
+                break;
+            }
+            if s.buf.len() - s.buf_pos > MAX_HEAD_BYTES {
+                return Err(String::from("response head too large"));
+            }
+            // Compact before appending more.
+            if s.buf_pos > 0 {
+                let mut nb: Vec<u8> = Vec::new();
+                let mut i = s.buf_pos;
+                while i < s.buf.len() {
+                    nb.push(s.buf[i]);
+                    i += 1;
+                }
+                s.buf = nb;
+                s.buf_pos = 0;
+            }
+            let data = stream_read_transport(&mut *s)?;
+            if data.len() == 0 {
+                return Err(String::from("connection closed before response head"));
+            }
+            {
+                let mut ai = 0;
+                while ai < data.len() {
+                    s.buf.push(data[ai]);
+                    ai += 1;
+                }
+            }
+        }
+        if s.status >= 100 && s.status < 200 {
+            if s.status == 101 {
+                return Err(String::from("101 upgrade responses are not supported"));
+            }
+            interim += 1;
+            if interim > 4 {
+                return Err(String::from("too many interim responses"));
+            }
+            continue;
+        }
+        return Ok(());
+    }
+}
+
+fn decide_framing(s: &mut ResponseStream, method: &str) -> Result<(), String> {
+    if method == "HEAD" || s.status == 204 || s.status == 304 {
+        s.framing = 3;
+        return Ok(());
+    }
+    let te = header_value(&s.header_names, &s.header_values, "transfer-encoding");
+    if te.len() > 0 {
+        if contains_ci(&te, "chunked") {
+            s.framing = 1;
+            return Ok(());
+        }
+        return Err(format!("unsupported transfer-encoding: {}", te));
+    }
+    // Content-Length: repeated headers must agree.
+    let mut cl = -1;
+    let mut i = 0;
+    while i < s.header_names.len() {
+        if s.header_names[i].clone() == "content-length" {
+            let v = parse_uint(&s.header_values[i].clone());
+            if v < 0 {
+                return Err(String::from("invalid content-length"));
+            }
+            if cl >= 0 && cl != v {
+                return Err(String::from("conflicting content-length headers"));
+            }
+            cl = v;
+        }
+        i += 1;
+    }
+    if cl >= 0 {
+        s.framing = 0;
+        s.remaining = cl;
+        if cl == 0 {
+            s.eof = 1;
+        }
+        return Ok(());
+    }
+    s.framing = 2;
+    return Ok(());
+}
+
+// ---------- connect / send ----------
+
+fn load_ca_bundle(client: &mut Client) -> String {
+    if client.ca_loaded == 1 {
+        return client.ca_pem.clone();
+    }
+    client.ca_loaded = 1;
+    if client.ca_pem.len() > 0 {
+        return client.ca_pem.clone();
+    }
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(String::from("/etc/ssl/certs/ca-certificates.crt"));
+    paths.push(String::from("/etc/pki/tls/certs/ca-bundle.crt"));
+    paths.push(String::from("/etc/ssl/cert.pem"));
+    paths.push(String::from("/etc/pki/tls/cert.pem"));
+    let mut i = 0;
+    while i < paths.len() {
+        let p = paths[i].clone();
+        match std::fs::read_to_string(&p) {
+            Ok(text) => {
+                if text.len() > 0 {
+                    client.ca_pem = text.clone();
+                    return text;
+                }
+            }
+            Err(_) => {},
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn build_request_head(
+    client: &mut Client,
+    req: &Request,
+    url: &Url,
+    has_body: bool,
+) -> String {
+    let mut head = format!("{} {} HTTP/1.1\r\n", req.method, request_target(url));
+    head = format!("{}Host: {}\r\n", head, host_header(url));
+    let mut have_ua = false;
+    let mut have_accept = false;
+    let mut i = 0;
+    while i < req.header_names.len() {
+        let name = req.header_names[i].clone();
+        if name == "user-agent" {
+            have_ua = true;
+        }
+        if name == "accept" {
+            have_accept = true;
+        }
+        head = format!("{}{}: {}\r\n", head, name, req.header_values[i].clone());
+        i += 1;
+    }
+    if !have_ua && client.user_agent.len() > 0 {
+        head = format!("{}User-Agent: {}\r\n", head, client.user_agent);
+    }
+    if !have_accept {
+        head = format!("{}Accept: */*\r\n", head);
+    }
+    head = format!("{}Accept-Encoding: identity\r\n", head);
+    if has_body || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        head = format!("{}Content-Length: {}\r\n", head, req.body.len());
+    }
+    head = format!("{}Connection: close\r\n\r\n", head);
+    return head;
+}
+
+fn clone_request(req: &Request) -> Request {
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < req.header_names.len() {
+        names.push(req.header_names[i].clone());
+        values.push(req.header_values[i].clone());
+        i += 1;
+    }
+    return Request {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        header_names: names,
+        header_values: values,
+        body: copy_bytes(&req.body),
+    };
+}
+
+fn exchange_attempt(
+    client: &mut Client,
+    req: &Request,
+    url: &Url,
+    start_nanos: i64,
+    addr: &str,
+    final_url: String,
+) -> ResponseStream {
+    let stream = match std::net::TcpStream::connect(addr) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_stream(format!("connect {}: {}", addr, e), final_url.clone(), 0);
+        },
+    };
+    // Clone first: one handle is the connection, the
+    // other shares the socket for timeouts/cancel.
+    let clone = match stream.try_clone() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_stream(format!("clone socket: {}", e), final_url.clone(), 0);
+        },
+    };
+    let _ = clone.set_write_timeout(client.idle_timeout_ms);
+    // Bound the TLS handshake reads too (they happen
+    // inside tls::connect, before stream_read_transport
+    // starts managing the timeout per read).
+    let mut hs_timeout = client.idle_timeout_ms;
+    if client.total_timeout_ms > 0 && (hs_timeout <= 0 || client.total_timeout_ms < hs_timeout) {
+        hs_timeout = client.total_timeout_ms;
+    }
+    let _ = clone.set_read_timeout(hs_timeout);
+    let cancel_tok = cancel_token_clone(&client.cancel);
+    // TLS handshake happens on a local TlsStream before the
+    // ResponseStream is assembled: taking &mut of a struct
+    // field moves the owned struct in Ferra.
+    let mut alpn = String::from("");
+    let mut s = if url.scheme == "https" {
+        let ca = load_ca_bundle(&mut *client);
+        if ca.len() == 0 {
+            return error_stream(
+                String::from(
+                    "no CA bundle: set client.ca_pem or install a system bundle",
+                ),
+                final_url.clone(),
+                0,
+            );
+        }
+        let mut ts = tls::new_stream(stream);
+        // SNI + hostname verification use the URL host.
+        // For an IP-literal host the tls package sends it
+        // as SNI too (some servers dislike that) and
+        // verifies it against IP SANs.
+        let host = url.host.clone();
+        match tls::connect(&mut ts, &host, &ca) {
+            Ok(()) => {},
+            Err(e) => {
+                return error_stream(format!("tls: {}", e), final_url.clone(), 0);
+            },
+        }
+        alpn = ts.alpn();
+        make_stream(
+            1,
+            clone,
+            ts,
+            cancel_tok,
+            start_nanos,
+            client.total_timeout_ms,
+            client.idle_timeout_ms,
+        )
+    } else {
+        make_stream(
+            0,
+            stream,
+            tls::new_stream(clone),
+            cancel_tok,
+            start_nanos,
+            client.total_timeout_ms,
+            client.idle_timeout_ms,
+        )
+    };
+    s.final_url = final_url.clone();
+    s.alpn = alpn;
+    match finish_exchange(&mut s, &mut *client, req, url) {
+        Ok(()) => return s,
+        Err(e) => {
+            s.error = e;
+            s.close_stream();
+            return s;
+        },
+    }
+}
+
+fn finish_exchange(
+    s: &mut ResponseStream,
+    client: &mut Client,
+    req: &Request,
+    url: &Url,
+) -> Result<(), String> {
+    let has_body = req.body.len() > 0;
+    let head = build_request_head(&mut *client, req, url, has_body);
+    let mut wire = str_to_bytes(&head);
+    append_bytes(&mut wire, &req.body);
+    match stream_write(&mut *s, &wire) {
+        Ok(()) => {},
+        Err(e) => return Err(format!("write request: {}", e)),
+    }
+    read_head(&mut *s)?;
+    let method = req.method.clone();
+    decide_framing(&mut *s, &method)?;
+    return Ok(());
+}
+
+// One exchange (no redirect following): connect, TLS if
+// https, send, read head, decide framing. On failure the
+// returned stream has `error` set.
+fn exchange(
+    client: &mut Client,
+    req: &Request,
+    url: &Url,
+    start_nanos: i64,
+) -> ResponseStream {
+    let final_url = url_to_string(url);
+    if is_cancelled(&client.cancel) {
+        return error_stream(String::from("cancelled"), final_url.clone(), 0);
+    }
+    let host = url.host.clone();
+    let addrs = match dns::lookup_host(&host) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_stream(format!("dns: {} ({})", e, host), final_url.clone(), 0);
+        },
+    };
+    if addrs.len() == 0 {
+        return error_stream(format!("dns: no addresses for {}", host), final_url.clone(), 0);
+    }
+    let mut last_err = String::from("cannot connect");
+    let mut ai = 0;
+    while ai < addrs.len() {
+        let addr = dns::join_host_port(&addrs[ai].clone(), url.port);
+        let s = exchange_attempt(&mut *client, req, url, start_nanos, &addr, final_url.clone());
+        // Only a TCP connect failure tries the next address;
+        // TLS/HTTP failures are final for this request.
+        if s.error.len() > 0 && starts_with(&s.error.clone(), "connect ") && ai + 1 < addrs.len() {
+            last_err = s.error.clone();
+            ai += 1;
+            continue;
+        }
+        return s;
+    }
+    return error_stream(last_err, final_url, 0);
+}
+
+// ---------- public entry points ----------
+
+fn is_redirect(status: i32) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+// Open a streaming response, following redirects if the
+// client allows. Check stream.error before reading; on
+// success stream.status/headers are ready and the body is
+// pulled with next_body_chunk()/next_sse_event()/read_body_all().
+//
+// Redirect rules: 307/308 preserve method and body;
+// 303 becomes GET (HEAD stays HEAD) and drops the body;
+// 301/302 become GET only for POST (fetch-spec behaviour),
+// other methods are preserved. Authorization and Cookie
+// headers are stripped when the host changes.
+pub fn open(client: &mut Client, req: &Request) -> ResponseStream {
+    let start_nanos = std::time::monotonic_nanos();
+    let mut cur_req = clone_request(req);
+    let mut url = parse_url(&cur_req.url.clone());
+    if url.valid == 0 {
+        return error_stream(url.error.clone(), cur_req.url.clone(), 0);
+    }
+    // Method token sanity: no whitespace/control smuggling.
+    let method_check = cur_req.method.clone();
+    let mut mi = 0;
+    while mi < method_check.len() {
+        let c = byte_at(&method_check, mi);
+        if c <= 32 || c >= 127 {
+            return error_stream(
+                String::from("invalid request method"),
+                cur_req.url.clone(),
+                0,
+            );
+        }
+        mi += 1;
+    }
+    if cur_req.method.len() == 0 {
+        return error_stream(
+            String::from("invalid request method"),
+            cur_req.url.clone(),
+            0,
+        );
+    }
+    let mut redirects = 0;
+    let mut s = error_stream(String::from(""), cur_req.url.clone(), 0);
+    loop {
+        s = exchange(&mut *client, &cur_req, &url, start_nanos);
+        s.redirects = redirects;
+        let location = s.response_header("location");
+        let follow = client.follow_redirects != 0 && is_redirect(s.status) && location.len() > 0;
+        if follow && redirects >= client.max_redirects {
+            s.error = format!("too many redirects (>{})", client.max_redirects);
+        }
+        if s.error.len() > 0 || !follow {
+            break;
+        }
+        let next_url = resolve_url(&url, &location);
+        s.close_stream();
+        if next_url.valid == 0 {
+            return error_stream(
+                format!("bad redirect location: {}", next_url.error),
+                url_to_string(&url),
+                redirects,
+            );
+        }
+        let cross_host = next_url.host != url.host || next_url.scheme != url.scheme || next_url.port != url.port;
+        if cross_host {
+            remove_header(&mut cur_req, "authorization");
+            remove_header(&mut cur_req, "cookie");
+        }
+        let drop_body = s.status == 303 || ((s.status == 301 || s.status == 302) && cur_req.method == "POST");
+        if drop_body {
+            if cur_req.method != "HEAD" {
+                cur_req.method = String::from("GET");
+            }
+            cur_req.body.clear();
+            remove_header(&mut cur_req, "content-type");
+        }
+        url = next_url;
+        cur_req.url = url_to_string(&url);
+        redirects += 1;
+    }
+    return s;
+}
+
+// Buffered fetch: open + drain the body (capped by
+// client.max_body_bytes). Any HTTP status is Ok; transport
+// and protocol failures are Err.
+pub fn fetch(client: &mut Client, req: &Request) -> Result<Response, String> {
+    let mut s = open(&mut *client, req);
+    if s.error.len() > 0 {
+        return Err(s.error.clone());
+    }
+    let body = match s.read_body_all(client.max_body_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            s.close_stream();
+            return Err(e);
+        },
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < s.header_names.len() {
+        names.push(s.header_names[i].clone());
+        values.push(s.header_values[i].clone());
+        i += 1;
+    }
+    let resp = Response {
+        status: s.status,
+        reason: s.reason.clone(),
+        header_names: names,
+        header_values: values,
+        body: body,
+        final_url: s.final_url.clone(),
+        redirects: s.redirects,
+        alpn: s.alpn.clone(),
+        tls_used: s.tls_used,
+    };
+    s.close_stream();
+    return Ok(resp);
+}
+
+pub fn get(client: &mut Client, url: &str) -> Result<Response, String> {
+    let req = get_request(url);
+    return fetch(&mut *client, &req);
+}
+
+pub fn post_json(
+    client: &mut Client,
+    url: &str,
+    body: &str,
+) -> Result<Response, String> {
+    let req = post_json_request(url, body);
+    return fetch(&mut *client, &req);
+}
+
+// ---------- tests ----------
+
+#[test]
+fn url_parse_basic() {
+    let u = parse_url("https://Example.COM:8443/v1/chat?x=1#frag");
+    assert_eq!(u.valid, 1);
+    assert!(u.scheme == "https");
+    assert!(u.host == "example.com");
+    assert_eq!(u.port, 8443);
+    assert!(u.path == "/v1/chat");
+    assert!(u.query == "x=1");
+    assert!(url_to_string(&u) == "https://example.com:8443/v1/chat?x=1");
+    let v = parse_url("http://127.0.0.1");
+    assert_eq!(v.port, 80);
+    assert!(v.path == "/");
+    let w = parse_url("https://[::1]:9443/a");
+    assert_eq!(w.valid, 1);
+    assert!(w.host == "::1");
+    assert!(url_to_string(&w) == "https://[::1]:9443/a");
+}
+
+#[test]
+fn url_parse_rejects() {
+    assert_eq!(parse_url("ftp://example.com/").valid, 0);
+    assert_eq!(parse_url("example.com").valid, 0);
+    assert_eq!(parse_url("https://user:pass@example.com/").valid, 0);
+    assert_eq!(parse_url("https://example.com:99999/").valid, 0);
+    assert_eq!(parse_url("https://exa mple.com/").valid, 0);
+    assert_eq!(parse_url("https:///path").valid, 0);
+}
+
+#[test]
+fn url_resolve_cases() {
+    let base = parse_url("https://api.example.com/v1/chat/completions?x=1");
+    assert!(
+        url_to_string(&resolve_url(&base, "/v2/models")) == "https://api.example.com/v2/models",
+    );
+    assert!(
+        url_to_string(&resolve_url(&base, "models")) == "https://api.example.com/v1/chat/models",
+    );
+    assert!(
+        url_to_string(&resolve_url(&base, "../models")) == "https://api.example.com/v1/models",
+    );
+    assert!(
+        url_to_string(
+            &resolve_url(&base, "?y=2"),
+        ) == "https://api.example.com/v1/chat/completions?y=2",
+    );
+    assert!(
+        url_to_string(
+            &resolve_url(
+                &base,
+                "//other.example.com/a",
+            ),
+        ) == "https://other.example.com/a",
+    );
+    assert!(
+        url_to_string(
+            &resolve_url(&base, "http://elsewhere.example/b"),
+        ) == "http://elsewhere.example/b",
+    );
+    assert!(
+        url_to_string(&resolve_url(&base, "./c/../d")) == "https://api.example.com/v1/chat/d",
+    );
+}
+
+#[test]
+fn header_validation() {
+    let mut req = post_json_request("https://example.com/", "{}");
+    match add_header(&mut req, "Authorization", "Bearer abc") {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    match add_header(&mut req, "x-bad", "a\r\nInjected: 1") {
+        Ok(()) => assert!(false, "CRLF header value accepted"),
+        Err(_) => {},
+    }
+    match add_header(&mut req, "Host", "evil.example") {
+        Ok(()) => assert!(false, "managed header accepted"),
+        Err(_) => {},
+    }
+    match add_header(&mut req, "bad name", "v") {
+        Ok(()) => assert!(false, "bad header name accepted"),
+        Err(_) => {},
+    }
+}
+
+fn chunked_decode_all(wire: &str, bytewise: bool) -> String {
+    let mut d = new_chunked_decoder();
+    let bytes = str_to_bytes(wire);
+    let mut out: Vec<u8> = Vec::new();
+    if bytewise {
+        let mut i = 0;
+        while i < bytes.len() {
+            let mut one: Vec<u8> = Vec::new();
+            one.push(bytes[i]);
+            match chunked_feed(&mut d, &one) {
+                Ok(()) => {},
+                Err(e) => assert!(false, "{}", e),
+            }
+            let ready = chunked_take_ready(&mut d);
+            append_bytes(&mut out, &ready);
+            i += 1;
+        }
+    } else {
+        match chunked_feed(&mut d, &bytes) {
+            Ok(()) => {},
+            Err(e) => assert!(false, "{}", e),
+        }
+        let ready = chunked_take_ready(&mut d);
+        append_bytes(&mut out, &ready);
+    }
+    assert!(chunked_is_done(&d));
+    match chunked_finish(&d) {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    return utf8_lossy(&out);
+}
+
+#[test]
+fn chunked_whole_and_bytewise() {
+    let wire = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    assert!(chunked_decode_all(wire, false) == "hello world");
+    assert!(chunked_decode_all(wire, true) == "hello world");
+}
+
+#[test]
+fn chunked_extensions_and_trailers() {
+    let wire = "a;foo=bar\r\n0123456789\r\n0\r\nX-Checksum: abc\r\n\r\n";
+    assert!(chunked_decode_all(wire, true) == "0123456789");
+    let mut d = new_chunked_decoder();
+    let bytes = str_to_bytes(wire);
+    match chunked_feed(&mut d, &bytes) {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(d.trailer_names.len(), 1);
+    assert!(d.trailer_names[0].clone() == "x-checksum");
+    assert!(d.trailer_values[0].clone() == "abc");
+}
+
+#[test]
+fn chunked_invalid_and_truncated() {
+    let mut d = new_chunked_decoder();
+    match chunked_feed(&mut d, &str_to_bytes("zz\r\nhello\r\n")) {
+        Ok(()) => assert!(false, "bad chunk size accepted"),
+        Err(_) => {},
+    }
+    let mut d2 = new_chunked_decoder();
+    match chunked_feed(&mut d2, &str_to_bytes("5\r\nhel")) {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    match chunked_finish(&d2) {
+        Ok(()) => assert!(false, "truncated chunked body accepted"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn sse_basic_multiline_and_fields() {
+    let mut p = new_sse_parser();
+    sse_feed(
+        &mut p,
+        &str_to_bytes(
+            ": heartbeat\nid: 42\nretry: 1500\nevent: token\ndata: hello\ndata: world\n\n",
+        ),
+    );
+    let ev = sse_next(&mut p);
+    assert_eq!(ev.kind, SSE_EVENT);
+    assert!(ev.event == "token");
+    assert!(ev.data == "hello\nworld");
+    assert!(ev.id == "42");
+    assert_eq!(ev.retry_ms, 1500);
+    assert_eq!(sse_next(&mut p).kind, SSE_EOF);
+}
+
+#[test]
+fn sse_split_across_chunks() {
+    // Splits inside a line, between CR and LF, and inside
+    // a multi-byte UTF-8 sequence (é = C3 A9).
+    let mut p = new_sse_parser();
+    sse_feed(&mut p, &str_to_bytes("data: caf"));
+    let mut tail: Vec<u8> = Vec::new();
+    tail.push(195);
+    sse_feed(&mut p, &tail);
+    assert_eq!(sse_next(&mut p).kind, SSE_EOF);
+    let mut tail2: Vec<u8> = Vec::new();
+    tail2.push(169);
+    tail2.push(13);
+    sse_feed(&mut p, &tail2);
+    assert_eq!(sse_next(&mut p).kind, SSE_EOF);
+    sse_feed(&mut p, &str_to_bytes("\n\r"));
+    assert_eq!(sse_next(&mut p).kind, SSE_EOF);
+    sse_feed(&mut p, &str_to_bytes("\n"));
+    let ev = sse_next(&mut p);
+    assert_eq!(ev.kind, SSE_EVENT);
+    assert_eq!(ev.data.len(), 5); // "caf" + 2-byte é
+    let ev_data = ev.data.clone();
+    assert!(starts_with(&ev_data, "caf"));
+}
+
+#[test]
+fn sse_bom_and_eof_discards_partial() {
+    let mut p = new_sse_parser();
+    let mut bom: Vec<u8> = Vec::new();
+    bom.push(239);
+    bom.push(187);
+    bom.push(191);
+    sse_feed(&mut p, &bom);
+    sse_feed(&mut p, &str_to_bytes("data: one\n\ndata: partial\n"));
+    let ev = sse_next(&mut p);
+    assert!(ev.data == "one");
+    sse_finish(&mut p);
+    assert_eq!(sse_next(&mut p).kind, SSE_EOF);
+}
+
+#[test]
+fn cancel_before_open() {
+    let mut client = new_client();
+    let tok = cancel_token_clone(&client.cancel);
+    cancel(&tok);
+    match get(&mut client, "http://127.0.0.1:9/") {
+        Ok(_) => assert!(false, "cancelled request succeeded"),
+        Err(e) => assert!(e == "cancelled"),
+    }
+}
+
+// ---- mock server tests (plain HTTP on loopback) ----
+
+fn mock_read_request(stream: &mut TcpStream) -> String {
+    let _ = (*stream).set_read_timeout(5000);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let text = utf8_lossy(&buf);
+        let head_at = find_sub(&text, "\r\n\r\n", 0);
+        if head_at >= 0 {
+            // Also wait for a declared body, if any.
+            let cl_pos = find_sub(&lower_ascii(&text), "content-length:", 0);
+            if cl_pos < 0 {
+                break;
+            }
+            let rest = substr(&text, cl_pos + 15, text.len());
+            let line_end = find_sub(&rest, "\r\n", 0);
+            let cl = parse_uint(&substr(&rest, 0, line_end));
+            if cl >= 0 && text.len() >= head_at + 4 + cl {
+                break;
+            }
+        }
+        match (*stream).read_up_to(4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break;
+                }
+                append_bytes(&mut buf, &chunk);
+            }
+            Err(_) => {
+                break;
+            },
+        }
+    }
+    return utf8_lossy(&buf);
+}
+
+fn mock_bind() -> (TcpListener, String) {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "bind: {}", e);
+            return mock_bind();
+        },
+    };
+    let addr = match listener.local_addr() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "local_addr: {}", e);
+            return mock_bind();
+        },
+    };
+    return (listener, addr);
+}
+
+// Serves one chunked SSE response, splitting chunks so SSE
+// events arrive split across chunk boundaries.
+fn mock_sse_server(listener: TcpListener) -> i32 {
+    let mut stream = match listener.accept() {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
+    let req = mock_read_request(&mut stream);
+    let mut score = 0;
+    if starts_with(&req, "POST /v1/chat HTTP/1.1") {
+        score += 1;
+    }
+    if contains_ci(&req, "authorization: bearer test-key") {
+        score += 1;
+    }
+    if find_sub(&req, "{\"stream\":true}", 0) >= 0 {
+        score += 1;
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let _ = stream.write_all_str(head);
+    // Chunk 1 ends mid-event, chunk 2 mid-line.
+    let _ = stream.write_all_str("f\r\ndata: {\"t\":\"hel\r\n");
+    std::thread::sleep(20);
+    let _ = stream.write_all_str("f\r\nlo\"}\n\ndata: [DO\r\n");
+    std::thread::sleep(20);
+    let _ = stream.write_all_str("5\r\nNE]\n\n\r\n");
+    let _ = stream.write_all_str("0\r\nX-Done: yes\r\n\r\n");
+    return score;
+}
+
+#[test]
+fn mock_chunked_sse_stream() {
+    let (listener, addr) = mock_bind();
+    let handle = std::thread::spawn(mock_sse_server, listener);
+    let mut client = new_client();
+    let url = format!("http://{}/v1/chat", addr);
+    let mut req = post_json_request(&url, "{\"stream\":true}");
+    match add_header(&mut req, "authorization", "Bearer test-key") {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    let mut stream = open(&mut client, &req);
+    assert!(stream.error.len() == 0, "open: {}", stream.error);
+    assert_eq!(stream.status, 200);
+    assert!(stream.response_header("content-type") == "text/event-stream");
+    let ev1 = match stream.next_sse_event() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "event1: {}", e);
+            eof_event()
+        },
+    };
+    assert_eq!(ev1.kind, SSE_EVENT);
+    assert!(ev1.data == "{\"t\":\"hello\"}");
+    let ev2 = match stream.next_sse_event() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "event2: {}", e);
+            eof_event()
+        },
+    };
+    assert!(ev2.data == "[DONE]");
+    let ev3 = match stream.next_sse_event() {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "event3: {}", e);
+            eof_event()
+        },
+    };
+    assert_eq!(ev3.kind, SSE_EOF);
+    stream.close_stream();
+    assert_eq!(handle.join(), 3);
+}
+
+// First request: 302 to /final on the same host. Second:
+// 200 with a content-length body. Scores whether the
+// Authorization header survived the same-host redirect.
+fn mock_redirect_server(listener: TcpListener) -> i32 {
+    let mut first = match listener.accept() {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
+    let _req1 = mock_read_request(&mut first);
+    let _ = first.write_all_str(
+        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n",
+    );
+    let mut second = match listener.accept() {
+        Ok(v) => v,
+        Err(_) => return -2,
+    };
+    let req2 = mock_read_request(&mut second);
+    let mut score = 0;
+    if starts_with(&req2, "GET /final HTTP/1.1") {
+        score += 1;
+    }
+    if contains_ci(&req2, "authorization: bearer test-key") {
+        score += 1;
+    }
+    let _ = second.write_all_str(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    return score;
+}
+
+#[test]
+fn mock_redirect_and_buffered_fetch() {
+    let (listener, addr) = mock_bind();
+    let handle = std::thread::spawn(mock_redirect_server, listener);
+    let mut client = new_client();
+    let url = format!("http://{}/start", addr);
+    let mut req = get_request(&url);
+    match add_header(&mut req, "authorization", "Bearer test-key") {
+        Ok(()) => {},
+        Err(e) => assert!(false, "{}", e),
+    }
+    let resp = match fetch(&mut client, &req) {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false, "fetch: {}", e);
+            return;
+        },
+    };
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.redirects, 1);
+    assert!(response_body_string(&resp) == "hello");
+    assert!(resp.final_url == format!("http://{}/final", addr));
+    assert_eq!(handle.join(), 2);
+}
+
+// Accepts and stalls: the client's idle timeout must fire.
+fn mock_stall_server(listener: TcpListener) -> i32 {
+    let mut stream = match listener.accept() {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
+    let _req = mock_read_request(&mut stream);
+    std::thread::sleep(900);
+    let _ = stream.write_all_str(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    );
+    return 1;
+}
+
+#[test]
+fn mock_idle_timeout() {
+    let (listener, addr) = mock_bind();
+    let handle = std::thread::spawn(mock_stall_server, listener);
+    let mut client = new_client();
+    client.idle_timeout_ms = 200;
+    let url = format!("http://{}/slow", addr);
+    match get(&mut client, &url) {
+        Ok(_) => assert!(false, "stalled request succeeded"),
+        Err(e) => {
+            let msg = e.clone();
+            assert!(find_sub(&msg, "timed out", 0) >= 0, "error: {}", msg);
+        },
+    }
+    assert_eq!(handle.join(), 1);
+}

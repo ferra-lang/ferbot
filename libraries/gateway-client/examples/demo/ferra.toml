@@ -1,0 +1,11 @@
+[package]
+name = "gateway-client-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+gateway-client = { path = "../.." }
+
+[[bin]]
+name = "demo"
+path = "src/main.fer"

@@ -1,0 +1,3539 @@
+// tool-gate — FerBot permission pipeline, tool gate and shell parser.
+//
+// Pure Ferra, no IO: this library only *decides*. The caller (ferbotd)
+// executes a tool call when the decision is Allow, shows an approval
+// card when it is Ask, and refuses when it is Deny. It implements
+// PLAN.md section 2.4-2.6 and the sovereignty rules of section 3:
+//
+//   scope check (tool mounted for this turn at all?)
+//   -> plan-mode edit gate
+//   -> hooks (fail closed for write/shell/root/publish)
+//   -> deny > ask > allow rule arbitration, source-order independent
+//   -> remembered grants (standing approvals)
+//   -> read-only fast path
+//   -> active mode policy (Ask / acceptEdits / plan / dontAsk / bypass)
+//
+// Bypass never covers root or publish, and can be disabled by a
+// system pin (`Policy.bypass_disabled`). Publish (git push, release)
+// is always Dat: no rule, grant or mode in this library can turn a
+// publish call into Allow; the strongest outcome available is Ask,
+// and the approval itself happens outside the library.
+//
+// Tool scope is a plain allow/deny list. `begin_turn` copies the
+// policy and scope into a fresh `Turn`, so a resumed thread reasserts
+// the *current* policy/scope and cannot keep a stale, wider mode from
+// before the resume. `intersect_scope` narrows a parent scope for a
+// subagent; a child can never widen it.
+//
+// The shell parser splits a script on top-level `&&`, `||`, `;`,
+// `|`, `&` and newlines, respecting single/double quotes and
+// backslash escapes, strips wrappers (sudo, env, xargs, timeout,
+// nice, nohup, ...) down to the real command, and authorizes every
+// segment independently: `ls && rm -rf /` allows `ls` and asks (or
+// denies) on `rm`. Scripts that cannot be decomposed safely —
+// command substitution `$(...)`, backticks, process substitution,
+// heredocs, subshells, control-flow keywords, `eval`, a program name
+// taken from a variable, unbalanced quotes — fall back to one
+// conservative whole-script Ask (Deny in dontAsk mode, where nobody
+// is present to answer; a matching deny rule still denies outright).
+// Dangerous command prefixes (rm, chmod, kill, git push, ...) always
+// prompt in Ask mode, even when an allow rule or a remembered grant
+// would otherwise cover them.
+//
+// Language-shape notes (same constraints as the ecosystem packages):
+// Ferra has no `Vec<struct>`, so rule/grant/hook/segment collections
+// are structs of parallel `Vec` columns; enums are `Move` and cannot
+// be moved out of a borrowed struct, so enum-valued fields are stored
+// as `i32` codes with `*_value` / `*_from_value` converters and the
+// public API speaks in enums at the boundary. No code here takes `&`
+// of a struct field.
+
+// ---------- verdicts, modes, risk, stages ----------
+
+// The outcome of an authorization, and also the effect of a rule.
+// Strength order for arbitration: Deny > Ask > Allow.
+pub enum Verdict {
+    Allow,
+    Ask,
+    Deny,
+}
+
+pub fn verdict_value(v: Verdict) -> i32 {
+    match v {
+        Verdict::Allow => {
+            return 0;
+        },
+        Verdict::Ask => {
+            return 1;
+        },
+        Verdict::Deny => {
+            return 2;
+        },
+    }
+}
+
+pub fn verdict_from_value(value: i32) -> Verdict {
+    if value == 2 {
+        return Verdict::Deny;
+    }
+    if value == 1 {
+        return Verdict::Ask;
+    }
+    return Verdict::Allow;
+}
+
+pub fn verdict_name(v: Verdict) -> String {
+    match v {
+        Verdict::Allow => {
+            return String::from("allow");
+        },
+        Verdict::Ask => {
+            return String::from("ask");
+        },
+        Verdict::Deny => {
+            return String::from("deny");
+        },
+    }
+}
+
+// The stronger (more restrictive) of two verdicts: deny beats ask
+// beats allow. This is the whole arbitration rule; it does not look
+// at which source produced either verdict.
+pub fn stronger(a: Verdict, b: Verdict) -> Verdict {
+    let av = verdict_value(a);
+    let bv = verdict_value(b);
+    if av >= bv {
+        return verdict_from_value(av);
+    }
+    return verdict_from_value(bv);
+}
+
+// Permission modes (PLAN.md 2.4). Ask is the default. AcceptEdits
+// auto-approves file edits but still asks for shell/root/publish.
+// Plan is the code-level edit gate. DontAsk is for headless routines:
+// anything not pre-approved by a rule or grant is denied, because
+// there is nobody to ask. Bypass auto-approves everything except
+// root and publish, which it never covers.
+pub enum Mode {
+    Ask,
+    AcceptEdits,
+    Plan,
+    DontAsk,
+    Bypass,
+}
+
+pub fn mode_value(m: Mode) -> i32 {
+    match m {
+        Mode::Ask => {
+            return 0;
+        },
+        Mode::AcceptEdits => {
+            return 1;
+        },
+        Mode::Plan => {
+            return 2;
+        },
+        Mode::DontAsk => {
+            return 3;
+        },
+        Mode::Bypass => {
+            return 4;
+        },
+    }
+}
+
+pub fn mode_from_value(value: i32) -> Mode {
+    if value == 1 {
+        return Mode::AcceptEdits;
+    }
+    if value == 2 {
+        return Mode::Plan;
+    }
+    if value == 3 {
+        return Mode::DontAsk;
+    }
+    if value == 4 {
+        return Mode::Bypass;
+    }
+    return Mode::Ask;
+}
+
+pub fn mode_name(m: Mode) -> String {
+    match m {
+        Mode::Ask => {
+            return String::from("ask");
+        },
+        Mode::AcceptEdits => {
+            return String::from("acceptEdits");
+        },
+        Mode::Plan => {
+            return String::from("plan");
+        },
+        Mode::DontAsk => {
+            return String::from("dontAsk");
+        },
+        Mode::Bypass => {
+            return String::from("bypass");
+        },
+    }
+}
+
+// Parse a mode name ("ask", "acceptEdits"/"accept-edits", "plan",
+// "dontAsk"/"dont-ask", "bypass"; ASCII case-insensitive) into `out`.
+// Returns false for anything else and leaves `out` unchanged.
+pub fn parse_mode(text: &str, out: &mut Mode) -> bool {
+    let t = text.trim().to_lowercase();
+    if t == "ask" || t == "default" {
+        *out = Mode::Ask;
+        return true;
+    }
+    if t == "acceptedits" || t == "accept-edits" || t == "accept_edits" {
+        *out = Mode::AcceptEdits;
+        return true;
+    }
+    if t == "plan" {
+        *out = Mode::Plan;
+        return true;
+    }
+    if t == "dontask" || t == "dont-ask" || t == "dont_ask" {
+        *out = Mode::DontAsk;
+        return true;
+    }
+    if t == "bypass" || t == "bypasspermissions" {
+        *out = Mode::Bypass;
+        return true;
+    }
+    return false;
+}
+
+// Risk classes (PLAN.md 2.5). Low is read/status/build-check class;
+// Approval is an ordinary write or shell command; High is a
+// destructive or hard-to-undo action; Root goes through the root
+// helper's fixed vocabulary; Publish is push/release, always Dat.
+pub enum Risk {
+    Low,
+    Approval,
+    High,
+    Root,
+    Publish,
+}
+
+pub fn risk_value(r: Risk) -> i32 {
+    match r {
+        Risk::Low => {
+            return 0;
+        },
+        Risk::Approval => {
+            return 1;
+        },
+        Risk::High => {
+            return 2;
+        },
+        Risk::Root => {
+            return 3;
+        },
+        Risk::Publish => {
+            return 4;
+        },
+    }
+}
+
+pub fn risk_from_value(value: i32) -> Risk {
+    if value == 1 {
+        return Risk::Approval;
+    }
+    if value == 2 {
+        return Risk::High;
+    }
+    if value == 3 {
+        return Risk::Root;
+    }
+    if value == 4 {
+        return Risk::Publish;
+    }
+    return Risk::Low;
+}
+
+pub fn risk_name(r: Risk) -> String {
+    match r {
+        Risk::Low => {
+            return String::from("low");
+        },
+        Risk::Approval => {
+            return String::from("approval");
+        },
+        Risk::High => {
+            return String::from("high");
+        },
+        Risk::Root => {
+            return String::from("root");
+        },
+        Risk::Publish => {
+            return String::from("publish");
+        },
+    }
+}
+
+// Which pipeline stage produced a decision. Carried on every
+// `Decision` so the approval card and the audit log can say *why*.
+pub enum Stage {
+    Scope,
+    PlanGate,
+    Hook,
+    Rule,
+    Grant,
+    ReadOnlyFastPath,
+    ModePolicy,
+    BypassRefused,
+    DangerousPrefix,
+    WholeScript,
+}
+
+pub fn stage_value(s: Stage) -> i32 {
+    match s {
+        Stage::Scope => {
+            return 0;
+        },
+        Stage::PlanGate => {
+            return 1;
+        },
+        Stage::Hook => {
+            return 2;
+        },
+        Stage::Rule => {
+            return 3;
+        },
+        Stage::Grant => {
+            return 4;
+        },
+        Stage::ReadOnlyFastPath => {
+            return 5;
+        },
+        Stage::ModePolicy => {
+            return 6;
+        },
+        Stage::BypassRefused => {
+            return 7;
+        },
+        Stage::DangerousPrefix => {
+            return 8;
+        },
+        Stage::WholeScript => {
+            return 9;
+        },
+    }
+}
+
+pub fn stage_from_value(value: i32) -> Stage {
+    if value == 1 {
+        return Stage::PlanGate;
+    }
+    if value == 2 {
+        return Stage::Hook;
+    }
+    if value == 3 {
+        return Stage::Rule;
+    }
+    if value == 4 {
+        return Stage::Grant;
+    }
+    if value == 5 {
+        return Stage::ReadOnlyFastPath;
+    }
+    if value == 6 {
+        return Stage::ModePolicy;
+    }
+    if value == 7 {
+        return Stage::BypassRefused;
+    }
+    if value == 8 {
+        return Stage::DangerousPrefix;
+    }
+    if value == 9 {
+        return Stage::WholeScript;
+    }
+    return Stage::Scope;
+}
+
+pub fn stage_name(s: Stage) -> String {
+    match s {
+        Stage::Scope => {
+            return String::from("scope");
+        },
+        Stage::PlanGate => {
+            return String::from("plan-gate");
+        },
+        Stage::Hook => {
+            return String::from("hook");
+        },
+        Stage::Rule => {
+            return String::from("rule");
+        },
+        Stage::Grant => {
+            return String::from("grant");
+        },
+        Stage::ReadOnlyFastPath => {
+            return String::from("read-only");
+        },
+        Stage::ModePolicy => {
+            return String::from("mode-policy");
+        },
+        Stage::BypassRefused => {
+            return String::from("bypass-refused");
+        },
+        Stage::DangerousPrefix => {
+            return String::from("dangerous-prefix");
+        },
+        Stage::WholeScript => {
+            return String::from("whole-script");
+        },
+    }
+}
+
+// Outcome of one PreToolUse hook, as reported by the caller. The
+// library never runs hooks itself (repo content does not run code
+// unasked; the daemon owns hook execution and its trust gate).
+// `Error` covers a hook that crashed, timed out or returned garbage:
+// for write/shell/root/publish calls the pipeline fails closed.
+pub enum HookOutcome {
+    Pass,
+    Deny,
+    Error,
+}
+
+pub fn hook_outcome_value(o: HookOutcome) -> i32 {
+    match o {
+        HookOutcome::Pass => {
+            return 0;
+        },
+        HookOutcome::Deny => {
+            return 1;
+        },
+        HookOutcome::Error => {
+            return 2;
+        },
+    }
+}
+
+// ---------- policy, scope, rules, grants, hooks ----------
+
+// The active permission policy. `bypass_disabled` is the system pin
+// (PLAN.md 2.4): when set, Bypass mode degrades to Ask. `plan_file`
+// is the one path writable in Plan mode ("" = no plan file, so plan
+// mode denies every write).
+pub struct Policy {
+    mode: i32,
+    bypass_disabled: bool,
+    plan_file: String,
+}
+
+pub fn policy(mode: Mode) -> Policy {
+    return Policy {
+        mode: mode_value(mode),
+        bypass_disabled: false,
+        plan_file: String::from(""),
+    };
+}
+
+pub fn policy_plan(plan_file: &str) -> Policy {
+    return Policy {
+        mode: mode_value(Mode::Plan),
+        bypass_disabled: false,
+        plan_file: String::from(plan_file),
+    };
+}
+
+pub fn policy_mode(p: &Policy) -> Mode {
+    return mode_from_value(p.mode);
+}
+
+pub fn policy_set_mode(p: &mut Policy, mode: Mode) {
+    p.mode = mode_value(mode);
+}
+
+pub fn policy_set_plan_file(p: &mut Policy, plan_file: &str) {
+    p.plan_file = String::from(plan_file);
+}
+
+// Apply the system pin: bypass mode can no longer auto-approve.
+pub fn policy_disable_bypass(p: &mut Policy) {
+    p.bypass_disabled = true;
+}
+
+// Tool scope: a plain allow/deny list of tool names, reasserted
+// every turn. A tool on the deny list is refused outright; when the
+// allow list is non-empty, only listed tools are mounted at all.
+// Deny wins over allow. An empty scope mounts every tool.
+pub struct Scope {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+pub fn scope_new() -> Scope {
+    let allow: Vec<String> = Vec::new();
+    let deny: Vec<String> = Vec::new();
+    return Scope { allow: allow, deny: deny };
+}
+
+fn vec_contains(v: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if &v[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn scope_allow_tool(s: &mut Scope, tool: &str) {
+    if !vec_contains(&s.allow, tool) {
+        s.allow.push(String::from(tool));
+    }
+}
+
+pub fn scope_deny_tool(s: &mut Scope, tool: &str) {
+    if !vec_contains(&s.deny, tool) {
+        s.deny.push(String::from(tool));
+    }
+}
+
+pub fn scope_allows(s: &Scope, tool: &str) -> bool {
+    if vec_contains(&s.deny, tool) {
+        return false;
+    }
+    if s.allow.len() == 0 {
+        return true;
+    }
+    return vec_contains(&s.allow, tool);
+}
+
+fn clone_strings(v: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i].clone());
+        i += 1;
+    }
+    return out;
+}
+
+pub fn scope_clone(s: &Scope) -> Scope {
+    return Scope { allow: clone_strings(&s.allow), deny: clone_strings(&s.deny) };
+}
+
+// Narrow `parent` by `child` (subagent scope): the result mounts a
+// tool only when both scopes mount it, so a child can never widen
+// its parent. Deny lists union.
+pub fn intersect_scope(parent: &Scope, child: &Scope) -> Scope {
+    let mut deny: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parent.deny.len() {
+        if !vec_contains(&deny, &parent.deny[i]) {
+            deny.push(parent.deny[i].clone());
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < child.deny.len() {
+        if !vec_contains(&deny, &child.deny[i]) {
+            deny.push(child.deny[i].clone());
+        }
+        i += 1;
+    }
+    let mut allow: Vec<String> = Vec::new();
+    if parent.allow.len() == 0 && child.allow.len() > 0 {
+        allow = clone_strings(&child.allow);
+    } else if child.allow.len() == 0 && parent.allow.len() > 0 {
+        allow = clone_strings(&parent.allow);
+    } else if parent.allow.len() > 0 && child.allow.len() > 0 {
+        i = 0;
+        while i < parent.allow.len() {
+            if vec_contains(&child.allow, &parent.allow[i]) {
+                allow.push(parent.allow[i].clone());
+            }
+            i += 1;
+        }
+    }
+    return Scope { allow: allow, deny: deny };
+}
+
+// Permission rules from every source (system pin, user config,
+// project config), merged into one list. Arbitration is
+// deny > ask > allow across *all* matching rules, independent of
+// source and insertion order: a project allow can never override a
+// system deny, wherever each sits in the list. `source` is kept only
+// so the decision reason can name the winning rule's origin.
+pub struct Rules {
+    tools: Vec<String>,
+    prefixes: Vec<String>,
+    effects: Vec<i32>,
+    sources: Vec<String>,
+}
+
+pub fn rules_new() -> Rules {
+    let tools: Vec<String> = Vec::new();
+    let prefixes: Vec<String> = Vec::new();
+    let effects: Vec<i32> = Vec::new();
+    let sources: Vec<String> = Vec::new();
+    return Rules { tools: tools, prefixes: prefixes, effects: effects, sources: sources };
+}
+
+// Add one rule. `tool_pattern` is a tool name, "*" for every tool,
+// or a prefix ending in "*" (e.g. "git-*"). `prefix` matches the
+// call target (a path, or the effective shell command) on a word
+// boundary; "" matches every target.
+pub fn add_rule(rules: &mut Rules, tool_pattern: &str, prefix: &str, effect: Verdict, source: &str) {
+    rules.tools.push(String::from(tool_pattern));
+    rules.prefixes.push(String::from(prefix));
+    rules.effects.push(verdict_value(effect));
+    rules.sources.push(String::from(source));
+}
+
+pub fn rule_count(rules: &Rules) -> i32 {
+    return rules.tools.len();
+}
+
+// Remembered grants: standing approvals Dat gave earlier ("restart
+// httpd without asking", "allow edits under src/"). Narrow, listed
+// and revocable. A grant can never authorize publish.
+pub struct Grants {
+    tools: Vec<String>,
+    prefixes: Vec<String>,
+}
+
+pub fn grants_new() -> Grants {
+    let tools: Vec<String> = Vec::new();
+    let prefixes: Vec<String> = Vec::new();
+    return Grants { tools: tools, prefixes: prefixes };
+}
+
+// Remember a grant. Returns false when an identical grant already
+// exists (nothing was added).
+pub fn remember_grant(grants: &mut Grants, tool: &str, prefix: &str) -> bool {
+    let mut i = 0;
+    while i < grants.tools.len() {
+        if &grants.tools[i] == tool && &grants.prefixes[i] == prefix {
+            return false;
+        }
+        i += 1;
+    }
+    grants.tools.push(String::from(tool));
+    grants.prefixes.push(String::from(prefix));
+    return true;
+}
+
+// Revoke one grant. Returns false when no such grant exists.
+pub fn revoke_grant(grants: &mut Grants, tool: &str, prefix: &str) -> bool {
+    let mut tools: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut removed = false;
+    let mut i = 0;
+    while i < grants.tools.len() {
+        if &grants.tools[i] == tool && &grants.prefixes[i] == prefix {
+            removed = true;
+        } else {
+            tools.push(grants.tools[i].clone());
+            prefixes.push(grants.prefixes[i].clone());
+        }
+        i += 1;
+    }
+    grants.tools = tools;
+    grants.prefixes = prefixes;
+    return removed;
+}
+
+pub fn grant_count(grants: &Grants) -> i32 {
+    return grants.tools.len();
+}
+
+pub fn grant_tool_at(grants: &Grants, i: i32) -> String {
+    if i < 0 || i >= grants.tools.len() {
+        return String::from("");
+    }
+    return grants.tools[i].clone();
+}
+
+pub fn grant_prefix_at(grants: &Grants, i: i32) -> String {
+    if i < 0 || i >= grants.prefixes.len() {
+        return String::from("");
+    }
+    return grants.prefixes[i].clone();
+}
+
+// PreToolUse hook results for one call, in the order the daemon ran
+// them. Any Deny blocks; any Error fails closed for
+// write/shell/root/publish calls.
+pub struct Hooks {
+    names: Vec<String>,
+    outcomes: Vec<i32>,
+}
+
+pub fn hooks_new() -> Hooks {
+    let names: Vec<String> = Vec::new();
+    let outcomes: Vec<i32> = Vec::new();
+    return Hooks { names: names, outcomes: outcomes };
+}
+
+pub fn add_hook(hooks: &mut Hooks, name: &str, outcome: HookOutcome) {
+    hooks.names.push(String::from(name));
+    hooks.outcomes.push(hook_outcome_value(outcome));
+}
+
+// ---------- tool calls and decisions ----------
+
+// One tool call presented to the gate. `target` is what rules and
+// grants match against (a file path, a service name, the effective
+// shell command); `alt_target` is a second spelling also matched
+// (for shell segments: the raw segment text, so a deny rule on
+// "sudo" still bites after wrapper stripping). Build calls with the
+// constructors below; adjust flags with the `call_set_*` setters.
+pub struct ToolCall {
+    tool: String,
+    action: String,
+    target: String,
+    alt_target: String,
+    risk: i32,
+    is_write: bool,
+    is_shell: bool,
+    is_root: bool,
+    is_publish: bool,
+    is_read_only: bool,
+}
+
+pub fn tool_call(tool: &str, action: &str, risk: Risk) -> ToolCall {
+    return ToolCall {
+        tool: String::from(tool),
+        action: String::from(action),
+        target: String::from(action),
+        alt_target: String::from(""),
+        risk: risk_value(risk),
+        is_write: false,
+        is_shell: false,
+        is_root: false,
+        is_publish: false,
+        is_read_only: false,
+    };
+}
+
+// A read/status call (logs, service status, file read, git status):
+// low risk, read-only, eligible for the fast path.
+pub fn read_call(tool: &str, action: &str) -> ToolCall {
+    let mut c = tool_call(tool, action, Risk::Low);
+    c.is_read_only = true;
+    return c;
+}
+
+// A filesystem write/edit of `path` through `tool`.
+pub fn write_call(tool: &str, path: &str) -> ToolCall {
+    let mut c = tool_call(tool, path, Risk::Approval);
+    c.is_write = true;
+    return c;
+}
+
+// A file edit (the acceptEdits / plan-mode notion of an edit).
+pub fn edit_call(path: &str) -> ToolCall {
+    return write_call("edit", path);
+}
+
+// A whole shell invocation presented as one call. Prefer
+// `authorize_shell`, which authorizes per segment; this constructor
+// is for callers that cannot decompose and accept one verdict for
+// the entire command line.
+pub fn shell_call(command: &str) -> ToolCall {
+    let mut c = tool_call("shell", command, Risk::Approval);
+    c.is_shell = true;
+    return c;
+}
+
+// A root-helper action (service control, package install, kernel
+// A/B upgrade): fixed vocabulary, approval-bound, never bypassed.
+pub fn root_call(action: &str) -> ToolCall {
+    let mut c = tool_call("root", action, Risk::Root);
+    c.is_write = true;
+    c.is_root = true;
+    return c;
+}
+
+// A read-only root-helper query (e.g. listing A/B slots).
+pub fn root_read_call(action: &str) -> ToolCall {
+    let mut c = tool_call("root", action, Risk::Root);
+    c.is_root = true;
+    c.is_read_only = true;
+    return c;
+}
+
+// A publish action (git push, release, registry publish): always
+// Dat, in every mode, under every rule and grant.
+pub fn publish_call(action: &str) -> ToolCall {
+    let mut c = tool_call("publish", action, Risk::Publish);
+    c.is_write = true;
+    c.is_publish = true;
+    return c;
+}
+
+pub fn call_set_target(c: &mut ToolCall, target: &str) {
+    c.target = String::from(target);
+}
+
+pub fn call_set_write(c: &mut ToolCall, v: bool) {
+    c.is_write = v;
+}
+
+pub fn call_set_read_only(c: &mut ToolCall, v: bool) {
+    c.is_read_only = v;
+}
+
+pub fn call_set_root(c: &mut ToolCall, v: bool) {
+    c.is_root = v;
+}
+
+pub fn call_set_publish(c: &mut ToolCall, v: bool) {
+    c.is_publish = v;
+}
+
+pub fn call_tool(c: &ToolCall) -> String {
+    return c.tool.clone();
+}
+
+pub fn call_action(c: &ToolCall) -> String {
+    return c.action.clone();
+}
+
+pub fn call_risk(c: &ToolCall) -> Risk {
+    return risk_from_value(c.risk);
+}
+
+// The gate's answer: a verdict, the stage that produced it, and a
+// human-readable reason. UI-agnostic: a desktop approval card, a CLI
+// text prompt and an audit log all render from this one value.
+pub struct Decision {
+    verdict: i32,
+    stage: i32,
+    reason: String,
+}
+
+fn make_decision(verdict: Verdict, stage: Stage, reason: String) -> Decision {
+    return Decision { verdict: verdict_value(verdict), stage: stage_value(stage), reason: reason };
+}
+
+pub fn decision_verdict(d: &Decision) -> Verdict {
+    return verdict_from_value(d.verdict);
+}
+
+pub fn decision_is_allow(d: &Decision) -> bool {
+    return d.verdict == 0;
+}
+
+pub fn decision_is_ask(d: &Decision) -> bool {
+    return d.verdict == 1;
+}
+
+pub fn decision_is_deny(d: &Decision) -> bool {
+    return d.verdict == 2;
+}
+
+pub fn decision_stage(d: &Decision) -> Stage {
+    return stage_from_value(d.stage);
+}
+
+pub fn decision_reason(d: &Decision) -> String {
+    return d.reason.clone();
+}
+
+// One-line approval prompt for a CLI (the desktop card renders the
+// same fields graphically).
+pub fn approval_prompt(d: &Decision, c: &ToolCall) -> String {
+    let tool = c.tool.clone();
+    let action = c.action.clone();
+    let reason = d.reason.clone();
+    let mut out = String::from("FerBot wants to run ");
+    out.push_str(&tool);
+    out.push_str(": ");
+    out.push_str(&action);
+    out.push_str(" [risk=");
+    out.push_str(&risk_name(risk_from_value(c.risk)));
+    out.push_str(", ");
+    out.push_str(&stage_name(stage_from_value(d.stage)));
+    out.push_str("] ");
+    out.push_str(&reason);
+    out.push_str(" Allow? [y/N]");
+    return out;
+}
+
+// One audit-log entry as a JSON object (NDJSON-friendly). Contains
+// the tool, action, risk, verdict, stage and reason — never
+// credentials; the caller redacts the action text before building
+// the call if it could carry a secret.
+pub fn decision_audit_json(d: &Decision, c: &ToolCall) -> String {
+    let tool = c.tool.clone();
+    let action = c.action.clone();
+    let reason = d.reason.clone();
+    let mut out = String::from("{\"tool\":");
+    out.push_str(&json::escape(&tool));
+    out.push_str(",\"action\":");
+    out.push_str(&json::escape(&action));
+    out.push_str(",\"risk\":");
+    out.push_str(&json::escape(&risk_name(risk_from_value(c.risk))));
+    out.push_str(",\"verdict\":");
+    out.push_str(&json::escape(&verdict_name(verdict_from_value(d.verdict))));
+    out.push_str(",\"stage\":");
+    out.push_str(&json::escape(&stage_name(stage_from_value(d.stage))));
+    out.push_str(",\"reason\":");
+    out.push_str(&json::escape(&reason));
+    out.push_str("}");
+    return out;
+}
+
+// ---------- matching ----------
+
+fn tool_pattern_matches(pattern: &str, tool: &str) -> bool {
+    if pattern == "*" || pattern == tool {
+        return true;
+    }
+    if pattern.ends_with("*") && pattern.len() > 1 {
+        // Prefix pattern: compare all but the trailing '*'.
+        let mut i = 0;
+        while i < pattern.len() - 1 {
+            if i >= tool.len() || pattern[i] != tool[i] {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Prefix match on a word boundary: "git push" matches
+// "git push origin" but not "git pushx"; "src/" matches "src/main"
+// (a prefix ending in '/' or ' ' continues freely); "" matches all.
+fn prefix_matches(prefix: &str, target: &str) -> bool {
+    if prefix.len() == 0 {
+        return true;
+    }
+    if !target.starts_with(prefix) {
+        return false;
+    }
+    if target.len() == prefix.len() {
+        return true;
+    }
+    let last = prefix[prefix.len() - 1];
+    if last == '/' || last == ' ' {
+        return true;
+    }
+    let next = target[prefix.len()];
+    return next == ' ' || next == '/' || next == '\t';
+}
+
+fn target_matches(prefix: &str, target: &str, alt_target: &str) -> bool {
+    if prefix_matches(prefix, target) {
+        return true;
+    }
+    if alt_target.len() > 0 && prefix_matches(prefix, alt_target) {
+        return true;
+    }
+    return false;
+}
+
+// ---------- the pipeline ----------
+
+// A turn's frozen policy + scope. `begin_turn` copies both from the
+// caller's current configuration, so resuming a thread reasserts
+// today's policy and scope; a wider mode from before the resume is
+// not carried in the turn and cannot be regained through it.
+pub struct Turn {
+    mode: i32,
+    bypass_disabled: bool,
+    plan_file: String,
+    scope_allow: Vec<String>,
+    scope_deny: Vec<String>,
+}
+
+pub fn begin_turn(p: &Policy, s: &Scope) -> Turn {
+    return Turn {
+        mode: p.mode,
+        bypass_disabled: p.bypass_disabled,
+        plan_file: p.plan_file.clone(),
+        scope_allow: clone_strings(&s.allow),
+        scope_deny: clone_strings(&s.deny),
+    };
+}
+
+pub fn turn_mode(t: &Turn) -> Mode {
+    return mode_from_value(t.mode);
+}
+
+fn authorize_core(
+    mode: i32,
+    bypass_disabled: bool,
+    plan_file: &str,
+    scope: &Scope,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    c: &ToolCall,
+) -> Decision {
+    let tool_name = c.tool.clone();
+    let target = c.target.clone();
+    let alt_target = c.alt_target.clone();
+    // 0. Scope: is this tool mounted for the turn at all?
+    if !scope_allows(scope, &tool_name) {
+        let mut reason = String::from("tool '");
+        reason.push_str(&tool_name);
+        reason.push_str("' is outside the scope for this turn");
+        return make_decision(Verdict::Deny, Stage::Scope, reason);
+    }
+
+    // 1. Plan-mode edit gate: only the plan file is writable. Shell
+    // segments classified as writes land here too (their target is
+    // the command, never the plan file); a generic shell call is
+    // permission-bound below instead of gate-denied.
+    if mode == mode_value(Mode::Plan) && c.is_write {
+        if c.is_shell || plan_file.len() == 0 || target != plan_file {
+            let mut reason = String::from(
+                "plan mode: writes are blocked until the plan is approved (only the plan file is writable); refused: ",
+            );
+            let action = c.action.clone();
+            reason.push_str(&action);
+            return make_decision(Verdict::Deny, Stage::PlanGate, reason);
+        }
+    }
+
+    // 2. Hooks, fail closed: an explicit deny blocks; a hook error
+    // blocks write/shell/root/publish calls. A hook error on a pure
+    // read does not block the read.
+    let mut i = 0;
+    while i < hooks.names.len() {
+        if hooks.outcomes[i] == 1 {
+            let mut reason = String::from("hook '");
+            reason.push_str(&hooks.names[i]);
+            reason.push_str("' denied this call");
+            return make_decision(Verdict::Deny, Stage::Hook, reason);
+        }
+        if hooks.outcomes[i] == 2 && (c.is_write || c.is_shell || c.is_root || c.is_publish) {
+            let mut reason = String::from("hook '");
+            reason.push_str(&hooks.names[i]);
+            reason.push_str("' failed; hooks fail closed for write/shell/root/publish");
+            return make_decision(Verdict::Deny, Stage::Hook, reason);
+        }
+        i += 1;
+    }
+
+    // 3. Rule arbitration: deny > ask > allow over every matching
+    // rule, independent of source and order.
+    let mut best = -1;
+    let mut best_source = String::from("");
+    i = 0;
+    while i < rules.tools.len() {
+        if tool_pattern_matches(
+            &rules.tools[i],
+            &tool_name,
+        ) && target_matches(&rules.prefixes[i], &target, &alt_target) {
+            if rules.effects[i] > best {
+                best = rules.effects[i];
+                best_source = rules.sources[i].clone();
+            }
+        }
+        i += 1;
+    }
+    if best >= 0 {
+        if best == 0 && c.is_publish {
+            return make_decision(
+                Verdict::Ask,
+                Stage::Rule,
+                String::from("an allow rule matched, but publish is always Dat's own approval"),
+            );
+        }
+        let mut reason = String::from("rule from ");
+        if best_source.len() == 0 {
+            reason.push_str("config");
+        } else {
+            reason.push_str(&best_source);
+        }
+        reason.push_str(" decided: ");
+        reason.push_str(&verdict_name(verdict_from_value(best)));
+        return make_decision(verdict_from_value(best), Stage::Rule, reason);
+    }
+
+    // 4. Remembered grants (standing approvals). Never publish.
+    i = 0;
+    while i < grants.tools.len() {
+        if tool_pattern_matches(
+            &grants.tools[i],
+            &tool_name,
+        ) && target_matches(&grants.prefixes[i], &target, &alt_target) {
+            if c.is_publish {
+                return make_decision(
+                    Verdict::Ask,
+                    Stage::Grant,
+                    String::from(
+                        "a remembered grant matched, but publish is always Dat's own approval",
+                    ),
+                );
+            }
+            return make_decision(
+                Verdict::Allow,
+                Stage::Grant,
+                String::from("covered by a remembered grant"),
+            );
+        }
+        i += 1;
+    }
+
+    // 5. Read-only fast path.
+    if c.is_read_only && !c.is_write && !c.is_root && !c.is_publish && c.risk == risk_value(
+        Risk::Low,
+    ) {
+        return make_decision(
+            Verdict::Allow,
+            Stage::ReadOnlyFastPath,
+            String::from("read-only call"),
+        );
+    }
+
+    // 6. Mode policy.
+    if mode == mode_value(Mode::Bypass) && !bypass_disabled {
+        if c.is_root || c.is_publish {
+            return make_decision(
+                Verdict::Ask,
+                Stage::BypassRefused,
+                String::from("bypass mode never covers root or publish; approval required"),
+            );
+        }
+        return make_decision(Verdict::Allow, Stage::ModePolicy, String::from("bypass mode"));
+    }
+    let effective = if mode == mode_value(Mode::Bypass) {
+        mode_value(Mode::Ask)
+    } else {
+        mode
+    };
+    if effective == mode_value(Mode::DontAsk) {
+        return make_decision(
+            Verdict::Deny,
+            Stage::ModePolicy,
+            String::from(
+                "dontAsk mode: not pre-approved by a rule or grant, and nobody is present to ask",
+            ),
+        );
+    }
+    if effective == mode_value(Mode::AcceptEdits) {
+        if c.is_write && !c.is_shell && !c.is_root && !c.is_publish {
+            return make_decision(
+                Verdict::Allow,
+                Stage::ModePolicy,
+                String::from("acceptEdits mode: file edit"),
+            );
+        }
+        if c.risk == risk_value(Risk::Low) && !c.is_shell && !c.is_write {
+            return make_decision(Verdict::Allow, Stage::ModePolicy, String::from("low-risk call"));
+        }
+        return make_decision(
+            Verdict::Ask,
+            Stage::ModePolicy,
+            String::from("acceptEdits mode: shell, root and publish still ask"),
+        );
+    }
+    if effective == mode_value(Mode::Plan) {
+        if c.is_write && !c.is_shell && plan_file.len() > 0 && target == plan_file {
+            return make_decision(
+                Verdict::Allow,
+                Stage::ModePolicy,
+                String::from("plan mode: writing the plan file"),
+            );
+        }
+        if c.risk == risk_value(Risk::Low) && !c.is_write && !c.is_shell {
+            return make_decision(Verdict::Allow, Stage::ModePolicy, String::from("low-risk call"));
+        }
+        return make_decision(
+            Verdict::Ask,
+            Stage::ModePolicy,
+            String::from("plan mode: this call is permission-bound until the plan is approved"),
+        );
+    }
+    // Ask mode (also the degradation of a pinned-off bypass).
+    if c.risk == risk_value(Risk::Low) && !c.is_write && !c.is_shell {
+        return make_decision(Verdict::Allow, Stage::ModePolicy, String::from("low-risk call"));
+    }
+    if mode == mode_value(Mode::Bypass) && bypass_disabled {
+        return make_decision(
+            Verdict::Ask,
+            Stage::ModePolicy,
+            String::from("bypass is disabled by system pin; asking instead"),
+        );
+    }
+    return make_decision(
+        Verdict::Ask,
+        Stage::ModePolicy,
+        String::from("ask mode: approval required"),
+    );
+}
+
+// Authorize one tool call under a policy and scope.
+pub fn authorize(
+    p: &Policy,
+    s: &Scope,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    c: &ToolCall,
+) -> Decision {
+    let plan_file = p.plan_file.clone();
+    return authorize_core(p.mode, p.bypass_disabled, &plan_file, s, rules, grants, hooks, c);
+}
+
+// Authorize one tool call inside a turn begun with `begin_turn`.
+pub fn authorize_turn(
+    t: &Turn,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    c: &ToolCall,
+) -> Decision {
+    let scope = Scope { allow: clone_strings(&t.scope_allow), deny: clone_strings(&t.scope_deny) };
+    let plan_file = t.plan_file.clone();
+    return authorize_core(t.mode, t.bypass_disabled, &plan_file, &scope, rules, grants, hooks, c);
+}
+
+// ---------- shell parsing ----------
+
+// A parsed shell script: one row per segment. `texts` is the raw
+// segment, `commands` the effective command after wrapper stripping
+// (what rules match and what the approval card shows), `programs`
+// the effective program basename, `operators` the operator before
+// the segment ("" for the first), `inners` the inner script for
+// `sh -c '...'` segments. When `decomposable` is false the segment
+// columns are best-effort only and authorization falls back to one
+// whole-script verdict.
+pub struct ShellParse {
+    texts: Vec<String>,
+    commands: Vec<String>,
+    programs: Vec<String>,
+    operators: Vec<String>,
+    inners: Vec<String>,
+    root_flags: Vec<i32>,
+    redirect_flags: Vec<i32>,
+    decomposable: bool,
+    script: String,
+}
+
+pub fn shell_decomposable(p: &ShellParse) -> bool {
+    return p.decomposable;
+}
+
+pub fn shell_segment_count(p: &ShellParse) -> i32 {
+    return p.texts.len();
+}
+
+pub fn shell_segment_text_at(p: &ShellParse, i: i32) -> String {
+    if i < 0 || i >= p.texts.len() {
+        return String::from("");
+    }
+    return p.texts[i].clone();
+}
+
+pub fn shell_segment_command_at(p: &ShellParse, i: i32) -> String {
+    if i < 0 || i >= p.commands.len() {
+        return String::from("");
+    }
+    return p.commands[i].clone();
+}
+
+pub fn shell_segment_program_at(p: &ShellParse, i: i32) -> String {
+    if i < 0 || i >= p.programs.len() {
+        return String::from("");
+    }
+    return p.programs[i].clone();
+}
+
+pub fn shell_segment_operator_at(p: &ShellParse, i: i32) -> String {
+    if i < 0 || i >= p.operators.len() {
+        return String::from("");
+    }
+    return p.operators[i].clone();
+}
+
+pub fn shell_segment_is_root_at(p: &ShellParse, i: i32) -> bool {
+    if i < 0 || i >= p.root_flags.len() {
+        return false;
+    }
+    return p.root_flags[i] != 0;
+}
+
+fn is_space(c: char) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+fn trim_str(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b && is_space(s[a]) {
+        a += 1;
+    }
+    while b > a && is_space(s[b - 1]) {
+        b -= 1;
+    }
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn substring(s: &str, a: i32, b: i32) -> String {
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn basename(path: &str) -> String {
+    let mut start = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == '/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return substring(path, start, path.len());
+}
+
+// Is `word` in a space-separated list like " ls cat grep "?
+fn word_in_list(list: &str, word: &str) -> bool {
+    let mut needle = String::from(" ");
+    needle.push_str(word);
+    needle.push_str(" ");
+    return list.contains(&needle);
+}
+
+fn is_assignment(word: &str) -> bool {
+    if word.len() == 0 {
+        return false;
+    }
+    let first = word[0];
+    let alpha = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_';
+    if !alpha {
+        return false;
+    }
+    let mut i = 1;
+    while i < word.len() {
+        let c = word[i];
+        if c == '=' {
+            return true;
+        }
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Tokenize one segment into words (quotes removed, escapes resolved).
+// Redirect operators and their targets are consumed, not returned;
+// `flags` receives [redirect_write, redirect_to_dev] as 0/1.
+fn tokenize(segment: &str, flags: &mut Vec<i32>) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::from("");
+    let mut in_word = false;
+    let mut i = 0;
+    while i < segment.len() {
+        let c = segment[i];
+        if is_space(c) {
+            if in_word {
+                words.push(cur);
+                cur = String::from("");
+                in_word = false;
+            }
+            i += 1;
+        } else if c == '\'' {
+            in_word = true;
+            i += 1;
+            while i < segment.len() && segment[i] != '\'' {
+                cur.push(segment[i]);
+                i += 1;
+            }
+            i += 1;
+        } else if c == '"' {
+            in_word = true;
+            i += 1;
+            while i < segment.len() && segment[i] != '"' {
+                if segment[i] == '\\' && i + 1 < segment.len() {
+                    let n = segment[i + 1];
+                    if n == '"' || n == '\\' || n == '$' || n == '`' {
+                        cur.push(n);
+                        i += 2;
+                    } else {
+                        cur.push(segment[i]);
+                        i += 1;
+                    }
+                } else {
+                    cur.push(segment[i]);
+                    i += 1;
+                }
+            }
+            i += 1;
+        } else if c == '\\' {
+            in_word = true;
+            if i + 1 < segment.len() {
+                cur.push(segment[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if c == '>' || c == '<' {
+            // Redirect. A bare fd number glued to it (2>) is not a word.
+            if in_word {
+                let mut all_digits = cur.len() > 0;
+                let mut j = 0;
+                while j < cur.len() {
+                    if cur[j] < '0' || cur[j] > '9' {
+                        all_digits = false;
+                    }
+                    j += 1;
+                }
+                if !all_digits {
+                    words.push(cur);
+                }
+                cur = String::from("");
+                in_word = false;
+            }
+            let mut write = false;
+            while i < segment.len() && (segment[i] == '>' || segment[i] == '<') {
+                if segment[i] == '>' {
+                    write = true;
+                }
+                i += 1;
+            }
+            if write {
+                flags[0] = 1;
+            }
+            if i < segment.len() && segment[i] == '&' {
+                // >&2 / <&0 style: fd target, no filename follows.
+                i += 1;
+                while i < segment.len() && !is_space(segment[i]) {
+                    i += 1;
+                }
+            } else {
+                while i < segment.len() && is_space(segment[i]) {
+                    i += 1;
+                }
+                let mut target = String::from("");
+                while i < segment.len() && !is_space(segment[i]) {
+                    if segment[i] == '\'' || segment[i] == '"' {
+                        i += 1;
+                    } else {
+                        target.push(segment[i]);
+                        i += 1;
+                    }
+                }
+                if write && target.starts_with("/dev/") && target != "/dev/null" {
+                    flags[1] = 1;
+                }
+            }
+        } else {
+            in_word = true;
+            cur.push(c);
+            i += 1;
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    return words;
+}
+
+// Skip option flags starting at `start`; flags named in `arg_flags`
+// (space-separated, e.g. " -u -g ") also consume the next word,
+// unless the value is attached (-u root / -uroot / --user=root).
+fn skip_flags(words: &Vec<String>, start: i32, arg_flags: &str) -> i32 {
+    let mut i = start;
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            return i + 1;
+        }
+        if w.len() < 2 || w[0] != '-' {
+            break;
+        }
+        if w[1] == '-' {
+            if w.contains("=") {
+                i += 1;
+            } else if word_in_list(arg_flags, w) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let two = substring(w, 0, 2);
+            if w.len() == 2 && word_in_list(arg_flags, &two) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if i > words.len() {
+        return words.len();
+    }
+    return i;
+}
+
+fn join_words(words: &Vec<String>, start: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < words.len() {
+        if i > start {
+            out.push_str(" ");
+        }
+        out.push_str(&words[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Result of analyzing one segment's words. Columns are filled by
+// `analyze_words` through out-parameters because Ferra structs
+// cannot be tuple elements in every position we need.
+struct SegmentInfo {
+    program: String,
+    command: String,
+    inner: String,
+    is_root: bool,
+    decomposable: bool,
+    word_start: i32,
+}
+
+fn is_shell_program(p: &str) -> bool {
+    return word_in_list(" sh bash zsh dash ash ksh mksh ", p);
+}
+
+// Strip wrappers (sudo, env, xargs, timeout, ...) and leading
+// assignments from `words`, returning the effective program/command.
+fn analyze_words(words: &Vec<String>) -> SegmentInfo {
+    let mut idx = 0;
+    let mut is_root = false;
+    let mut decomposable = true;
+    let mut guard = 0;
+    while idx < words.len() && guard <= words.len() + 1 {
+        guard += 1;
+        while idx < words.len() && is_assignment(&words[idx]) {
+            idx += 1;
+        }
+        if idx >= words.len() {
+            break;
+        }
+        let prog = basename(&words[idx]);
+        if prog == "sudo" || prog == "doas" || prog == "pkexec" {
+            is_root = true;
+            idx = skip_flags(
+                words,
+                idx + 1,
+                " -u -g -h -p -C -T -D -R --user --group --host --prompt --chdir ",
+            );
+            while idx < words.len() && is_assignment(&words[idx]) {
+                idx += 1;
+            }
+        } else if prog == "env" {
+            let mut j = idx + 1;
+            while j < words.len() {
+                if &words[j] == "-S" || words[j].starts_with("-S") && words[j].len() > 2 {
+                    decomposable = false;
+                }
+                j += 1;
+            }
+            idx = skip_flags(words, idx + 1, " -u -C --unset --chdir ");
+            while idx < words.len() && is_assignment(&words[idx]) {
+                idx += 1;
+            }
+            if idx >= words.len() {
+                // Bare `env` prints the environment: read-only.
+                return SegmentInfo {
+                    program: String::from("env"),
+                    command: String::from("env"),
+                    inner: String::from(""),
+                    is_root: is_root,
+                    decomposable: decomposable,
+                    word_start: idx,
+                };
+            }
+        } else if prog == "xargs" {
+            idx = skip_flags(
+                words,
+                idx + 1,
+                " -n -P -I -L -s -E -d -a --max-args --max-procs --replace --max-lines --max-chars --eof --delimiter --arg-file ",
+            );
+            if idx >= words.len() {
+                return SegmentInfo {
+                    program: String::from("echo"),
+                    command: String::from("echo"),
+                    inner: String::from(""),
+                    is_root: is_root,
+                    decomposable: decomposable,
+                    word_start: idx,
+                };
+            }
+        } else if prog == "timeout" {
+            idx = skip_flags(words, idx + 1, " -k -s --kill-after --signal ");
+            if idx < words.len() {
+                idx += 1; // the duration
+            }
+        } else if prog == "nice" {
+            idx = skip_flags(words, idx + 1, " -n --adjustment ");
+        } else if prog == "nohup" || prog == "setsid" {
+            idx += 1;
+        } else if prog == "stdbuf" {
+            idx = skip_flags(words, idx + 1, " -i -o -e --input --output --error ");
+        } else if prog == "command" || prog == "builtin" {
+            if idx + 1 < words.len() && (&words[idx + 1] == "-v" || &words[idx + 1] == "-V") {
+                return SegmentInfo {
+                    program: String::from("command"),
+                    command: join_words(words, idx),
+                    inner: String::from(""),
+                    is_root: is_root,
+                    decomposable: decomposable,
+                    word_start: idx,
+                };
+            }
+            idx = skip_flags(words, idx + 1, " ");
+        } else if prog == "exec" {
+            idx = skip_flags(words, idx + 1, " -a ");
+            if idx >= words.len() {
+                return SegmentInfo {
+                    program: String::from("exec"),
+                    command: String::from("exec"),
+                    inner: String::from(""),
+                    is_root: is_root,
+                    decomposable: decomposable,
+                    word_start: idx,
+                };
+            }
+        } else if prog == "time" || prog == "watch" {
+            idx = skip_flags(words, idx + 1, " -n --interval ");
+            if idx >= words.len() {
+                return SegmentInfo {
+                    program: prog.clone(),
+                    command: prog.clone(),
+                    inner: String::from(""),
+                    is_root: is_root,
+                    decomposable: decomposable,
+                    word_start: idx,
+                };
+            }
+        } else if prog == "ionice" {
+            idx = skip_flags(words, idx + 1, " -c -n -p --class --level --pid ");
+        } else if prog == "chrt" {
+            idx = skip_flags(words, idx + 1, " -p --pid ");
+            if idx < words.len() && idx + 1 < words.len() {
+                idx += 1; // the priority
+            }
+        } else if prog == "taskset" {
+            idx = skip_flags(words, idx + 1, " -c -p --cpu-list --pid ");
+            if idx < words.len() && idx + 1 < words.len() && !words[idx].contains("/") {
+                idx += 1; // the affinity mask
+            }
+        } else if prog == "flock" {
+            idx = skip_flags(words, idx + 1, " -w --timeout ");
+            if idx < words.len() && idx + 1 < words.len() {
+                idx += 1; // the lock file
+            }
+        } else if prog == "busybox" || prog == "toybox" {
+            idx += 1;
+        } else if prog == "systemd-run" {
+            is_root = true;
+            idx = skip_flags(
+                words,
+                idx + 1,
+                " -p --property --unit --description --setenv -E --working-directory ",
+            );
+        } else if prog == "runuser" {
+            is_root = true;
+            idx = skip_flags(words, idx + 1, " -u --user ");
+        } else {
+            break;
+        }
+    }
+    if idx >= words.len() {
+        // Wrappers with nothing inside (bare sudo, timeout with no
+        // command, a lone assignment): cannot tell what would run.
+        return SegmentInfo {
+            program: String::from(""),
+            command: join_words(words, 0),
+            inner: String::from(""),
+            is_root: is_root,
+            decomposable: false,
+            word_start: idx,
+        };
+    }
+    let program = basename(&words[idx]);
+    let mut inner = String::from("");
+    if program.len() == 0 || program[0] == '$' {
+        decomposable = false;
+    }
+    if word_in_list(
+        " for while until if then else elif fi case esac select function { } [[ ]] do done eval source . ",
+        &program,
+    ) {
+        decomposable = false;
+    }
+    if is_shell_program(&program) || program == "su" || program == "runuser" {
+        if program == "su" {
+            is_root = true;
+        }
+        // Find -c (possibly combined, e.g. -lc) and its script.
+        let mut j = idx + 1;
+        let mut found = false;
+        while j < words.len() {
+            let w = &words[j];
+            if w.len() >= 2 && w[0] == '-' && w[1] != '-' && w.contains("c") {
+                if j + 1 < words.len() {
+                    inner = words[j + 1].clone();
+                    found = true;
+                } else {
+                    decomposable = false;
+                }
+                break;
+            }
+            if w == "--" {
+                break;
+            }
+            j += 1;
+        }
+        if !found && inner.len() == 0 {
+            // `bash script.sh` or a bare interactive shell: the
+            // contents are not visible to the gate.
+            decomposable = false;
+        }
+    }
+    if word_in_list(" python python3 perl ruby node php lua ", &program) {
+        let mut j = idx + 1;
+        while j < words.len() {
+            let w = &words[j];
+            if w == "-c" || w == "-e" || w == "--eval" {
+                decomposable = false;
+            }
+            j += 1;
+        }
+    }
+    if program == "awk" || program == "gawk" || program == "mawk" {
+        let mut j = idx + 1;
+        while j < words.len() {
+            if words[j].contains("system") || words[j].contains("getline") {
+                decomposable = false;
+            }
+            j += 1;
+        }
+    }
+    let mut effective = program.clone();
+    if idx + 1 < words.len() {
+        effective.push_str(" ");
+        effective.push_str(&join_words(words, idx + 1));
+    }
+    return SegmentInfo {
+        program: program,
+        command: effective,
+        inner: inner,
+        is_root: is_root,
+        decomposable: decomposable,
+        word_start: idx,
+    };
+}
+
+// The effective command of one segment with wrappers stripped:
+// strip_wrappers("sudo env FOO=1 rm -rf /tmp/x") == "rm -rf /tmp/x".
+pub fn strip_wrappers(segment: &str) -> String {
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(segment, &mut flags);
+    let info = analyze_words(&words);
+    return info.command;
+}
+
+// The effective program basename of one segment.
+pub fn command_program(segment: &str) -> String {
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(segment, &mut flags);
+    let info = analyze_words(&words);
+    return info.program;
+}
+
+// Split a script into top-level segments. Operators inside quotes
+// do not split. Anything the parser cannot decompose safely flips
+// `decomposable` to false (see the module header for the list).
+pub fn parse_shell(script: &str) -> ShellParse {
+    let mut raw_texts: Vec<String> = Vec::new();
+    let mut raw_ops: Vec<String> = Vec::new();
+    let mut decomposable = true;
+    let mut quote = 0; // 0 none, 1 single, 2 double
+    let mut seg_start = 0;
+    let mut pending_op = String::from("");
+    let mut i = 0;
+    while i < script.len() {
+        let c = script[i];
+        if quote == 1 {
+            if c == '\'' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if quote == 2 {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                quote = 0;
+            } else if c == '`' {
+                decomposable = false;
+            } else if c == '$' && i + 1 < script.len() && script[i + 1] == '(' {
+                decomposable = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            quote = 1;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            quote = 2;
+            i += 1;
+            continue;
+        }
+        if c == '`' {
+            decomposable = false;
+            i += 1;
+            continue;
+        }
+        if c == '$' && i + 1 < script.len() && script[i + 1] == '(' {
+            decomposable = false;
+            i += 1;
+            continue;
+        }
+        if (c == '<' || c == '>') && i + 1 < script.len() && script[i + 1] == '(' {
+            decomposable = false;
+            i += 1;
+            continue;
+        }
+        if c == '<' && i + 1 < script.len() && script[i + 1] == '<' {
+            decomposable = false; // heredoc / herestring
+            i += 1;
+            continue;
+        }
+        if c == '(' || c == ')' {
+            decomposable = false; // subshell / arithmetic / function def
+            i += 1;
+            continue;
+        }
+        // Operators. `&>` and `>&` are redirects, not backgrounding.
+        let mut op = String::from("");
+        let mut op_len = 0;
+        if c == '&' && i + 1 < script.len() && script[i + 1] == '&' {
+            op = String::from("&&");
+            op_len = 2;
+        } else if c == '|' && i + 1 < script.len() && script[i + 1] == '|' {
+            op = String::from("||");
+            op_len = 2;
+        } else if c == ';' {
+            if i + 1 < script.len() && script[i + 1] == ';' {
+                decomposable = false; // case terminator
+            }
+            op = String::from(";");
+            op_len = 1;
+        } else if c == '|' {
+            op = String::from("|");
+            op_len = 1;
+        } else if c == '&' {
+            let next_is_redirect = i + 1 < script.len() && script[i + 1] == '>';
+            let prev_is_redirect = i > 0 && script[i - 1] == '>';
+            if !next_is_redirect && !prev_is_redirect {
+                op = String::from("&");
+                op_len = 1;
+            }
+        } else if c == '\n' {
+            op = String::from(";");
+            op_len = 1;
+        }
+        if op_len > 0 {
+            raw_texts.push(substring(script, seg_start, i));
+            raw_ops.push(pending_op);
+            pending_op = op;
+            i += op_len;
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if quote != 0 {
+        decomposable = false;
+    }
+    raw_texts.push(substring(script, seg_start, script.len()));
+    raw_ops.push(pending_op);
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut commands: Vec<String> = Vec::new();
+    let mut programs: Vec<String> = Vec::new();
+    let mut operators: Vec<String> = Vec::new();
+    let mut inners: Vec<String> = Vec::new();
+    let mut root_flags: Vec<i32> = Vec::new();
+    let mut redirect_flags: Vec<i32> = Vec::new();
+    let mut k = 0;
+    while k < raw_texts.len() {
+        let text = trim_str(&raw_texts[k]);
+        if text.len() == 0 {
+            // A dangling && / || / | with nothing after it is a
+            // script we do not understand; a stray ";" or newline
+            // is harmless.
+            if k == raw_texts.len() - 1 && k > 0 {
+                let op = &raw_ops[k];
+                if op == "&&" || op == "||" || op == "|" {
+                    decomposable = false;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        let mut flags: Vec<i32> = Vec::new();
+        flags.push(0);
+        flags.push(0);
+        let words = tokenize(&text, &mut flags);
+        if words.len() == 0 {
+            // Redirect-only segment (e.g. "> file"): a write with
+            // no program. Keep it as a segment so it is authorized.
+            texts.push(text.clone());
+            commands.push(String::from(""));
+            programs.push(String::from(""));
+            operators.push(raw_ops[k].clone());
+            inners.push(String::from(""));
+            root_flags.push(0);
+            redirect_flags.push(flags[0]);
+            k += 1;
+            continue;
+        }
+        let info = analyze_words(&words);
+        if !info.decomposable {
+            decomposable = false;
+        }
+        texts.push(text);
+        commands.push(info.command.clone());
+        programs.push(info.program.clone());
+        operators.push(raw_ops[k].clone());
+        inners.push(info.inner.clone());
+        if info.is_root {
+            root_flags.push(1);
+        } else {
+            root_flags.push(0);
+        }
+        redirect_flags.push(flags[0]);
+        k += 1;
+    }
+    return ShellParse {
+        texts: texts,
+        commands: commands,
+        programs: programs,
+        operators: operators,
+        inners: inners,
+        root_flags: root_flags,
+        redirect_flags: redirect_flags,
+        decomposable: decomposable,
+        script: String::from(script),
+    };
+}
+
+// ---------- command classification ----------
+
+fn subcommand(words: &Vec<String>, start: i32) -> String {
+    // First non-flag word at or after `start` ("" when none).
+    let mut i = start;
+    while i < words.len() {
+        if words[i].len() == 0 || words[i][0] != '-' {
+            return words[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// `service NAME ACTION` vs `systemctl ACTION NAME`.
+fn service_action(program: &str, words: &Vec<String>, start: i32) -> String {
+    if program == "service" {
+        if start + 2 < words.len() {
+            return words[start + 2].clone();
+        }
+        return String::from("");
+    }
+    return subcommand(words, start + 1);
+}
+
+fn words_contain(words: &Vec<String>, needle: &str) -> bool {
+    let mut i = 0;
+    while i < words.len() {
+        if &words[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn any_word_starts_with(words: &Vec<String>, prefix: &str) -> bool {
+    let mut i = 0;
+    while i < words.len() {
+        if words[i].starts_with(prefix) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Is this effective command a publish action (always Dat)?
+fn command_is_publish(program: &str, words: &Vec<String>, start: i32) -> bool {
+    let sub = subcommand(words, start + 1);
+    if program == "git" && sub == "push" {
+        return true;
+    }
+    if (program == "ferra" || program == "cargo" || program == "npm" || program == "yarn") && sub == "publish" {
+        return true;
+    }
+    if program == "gem" && sub == "push" {
+        return true;
+    }
+    return false;
+}
+
+// Does this command need the root helper (or root at all)?
+fn command_is_root(program: &str, words: &Vec<String>, start: i32) -> bool {
+    if word_in_list(
+        " reboot shutdown poweroff halt mount umount su passwd useradd usermod userdel groupadd groupdel iptables nft sysctl modprobe insmod rmmod ",
+        program,
+    ) {
+        return true;
+    }
+    let sub = subcommand(words, start + 1);
+    if (program == "service" || program == "systemctl") && word_in_list(
+        " start stop restart reload enable disable mask unmask daemon-reload ",
+        &service_action(program, words, start),
+    ) {
+        return true;
+    }
+    if program == "ferra-pkg" && word_in_list(" install remove upgrade downgrade ", &sub) {
+        return true;
+    }
+    if program == "docker" && !word_in_list(" ps images logs inspect version info ", &sub) {
+        return true; // docker is root-equivalent
+    }
+    return false;
+}
+
+// Dangerous prefixes: always prompt in Ask mode (PLAN.md 2.4).
+fn command_is_dangerous(program: &str, words: &Vec<String>, start: i32) -> bool {
+    if word_in_list(
+        " rm rmdir chmod chown chgrp kill killall pkill dd shred wipefs truncate reboot shutdown poweroff halt mount umount su passwd useradd usermod userdel iptables nft mkfs ",
+        program,
+    ) {
+        return true;
+    }
+    if program.starts_with("mkfs") {
+        return true;
+    }
+    let sub = subcommand(words, start + 1);
+    if program == "git" && sub == "push" {
+        return true;
+    }
+    if program == "git" && sub == "reset" && words_contain(words, "--hard") {
+        return true;
+    }
+    if program == "git" && sub == "clean" && (any_word_starts_with(
+        words,
+        "-f",
+    ) || words_contain(words, "--force")) {
+        return true;
+    }
+    if program == "find" && (words_contain(
+        words,
+        "-exec",
+    ) || words_contain(words, "-execdir") || words_contain(words, "-delete")) {
+        return true;
+    }
+    if (program == "service" || program == "systemctl") && word_in_list(
+        " start stop restart ",
+        &service_action(program, words, start),
+    ) {
+        return true;
+    }
+    if program == "ferra-pkg" && word_in_list(" install remove upgrade ", &sub) {
+        return true;
+    }
+    return false;
+}
+
+// Read-only commands: eligible for the fast path when they carry no
+// write redirect and no root wrapper. Unknown programs are not
+// read-only. This list is deliberately conservative.
+fn command_is_read_only(program: &str, words: &Vec<String>, start: i32) -> bool {
+    if word_in_list(
+        " ls cat head tail grep egrep fgrep rg pwd echo printf whoami id date uname ps df du free uptime stat file wc sort uniq cut tr rev tac nl od hexdump xxd strings which type printenv hostname lsblk ip addr ifconfig netstat ss ping dig host nslookup getent env true false test [ cd export alias umask set history jobs command basename dirname realpath readlink md5sum sha256sum sha1sum cksum diff cmp comm join paste column fold expand unexpand seq yes sleep clear tput man info help ",
+        program,
+    ) {
+        if program == "sort" && any_word_starts_with(words, "-o") {
+            return false;
+        }
+        if program == "ip" {
+            let sub = subcommand(words, start + 1);
+            let sub2 = subcommand(words, start + 2);
+            if word_in_list(
+                " add del set flush up down ",
+                &sub,
+            ) || word_in_list(" add del set flush ", &sub2) {
+                return false;
+            }
+        }
+        if program == "hostname" && words.len() > start + 1 && words[start + 1][0] != '-' {
+            return false; // setting the hostname
+        }
+        if program == "date" && any_word_starts_with(words, "-s") {
+            return false;
+        }
+        return true;
+    }
+    let sub = subcommand(words, start + 1);
+    if program == "git" {
+        if sub == "config" {
+            return words_contain(
+                words,
+                "--list",
+            ) || words_contain(words, "--get") || words_contain(words, "-l");
+        }
+        return word_in_list(
+            " status diff log show branch remote rev-parse ls-files ls-tree cat-file blame describe shortlog ",
+            &sub,
+        ) && !words_contain(
+            words,
+            "--unset",
+        ) && !(sub == "branch" && (words_contain(
+            words,
+            "-D",
+        ) || words_contain(words, "-d") || words_contain(words, "-m")));
+    }
+    if program == "service" || program == "systemctl" {
+        return word_in_list(
+            " status list list-units show is-active is-enabled cat ",
+            &service_action(program, words, start),
+        );
+    }
+    if program == "ferra" {
+        return word_in_list(
+            " check --version --help version help ",
+            &sub,
+        ) || words_contain(words, "--version");
+    }
+    if program == "ferra-pkg" {
+        return word_in_list(" list search info show ", &sub);
+    }
+    if program == "find" {
+        return !words_contain(
+            words,
+            "-exec",
+        ) && !words_contain(
+            words,
+            "-execdir",
+        ) && !words_contain(words, "-delete") && !words_contain(words, "-fprint");
+    }
+    if program == "sed" {
+        return !any_word_starts_with(words, "-i");
+    }
+    if program == "awk" || program == "gawk" || program == "mawk" {
+        return true; // system()/getline already made it undecomposable
+    }
+    if program == "tar" {
+        return any_word_starts_with(
+            words,
+            "-t",
+        ) || words_contain(words, "t") || words_contain(words, "-tf") || words_contain(words, "tf");
+    }
+    if program == "unzip" {
+        return words_contain(words, "-l") || words_contain(words, "-v");
+    }
+    if program == "docker" {
+        return word_in_list(" ps images logs inspect version info ", &sub);
+    }
+    if program == "kubectl" {
+        return word_in_list(" get describe logs version ", &sub);
+    }
+    if program == "journalctl" || program == "dmesg" {
+        return true;
+    }
+    return false;
+}
+
+// Public classification of one segment (wrappers are stripped
+// first, so "sudo rm x" is dangerous and "env ls" is read-only).
+pub fn is_dangerous_command(segment: &str) -> bool {
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(segment, &mut flags);
+    let info = analyze_words(&words);
+    if info.is_root {
+        return true;
+    }
+    if flags[1] != 0 {
+        return true; // redirect into /dev/*
+    }
+    let program = info.program.clone();
+    return command_is_dangerous(&program, &words, info.word_start);
+}
+
+pub fn is_read_only_command(segment: &str) -> bool {
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(segment, &mut flags);
+    let info = analyze_words(&words);
+    if info.is_root || flags[0] != 0 {
+        return false;
+    }
+    let program = info.program.clone();
+    return command_is_read_only(&program, &words, info.word_start);
+}
+
+// ---------- per-segment shell authorization ----------
+
+// The verdict for a whole script plus one verdict per segment. The
+// overall verdict is the most restrictive segment verdict; the
+// caller may run the script only when it is Allow, and the approval
+// card shows exactly which segments asked or were denied.
+pub struct ShellDecision {
+    verdict: i32,
+    reason: String,
+    texts: Vec<String>,
+    commands: Vec<String>,
+    verdicts: Vec<i32>,
+    stages: Vec<i32>,
+    reasons: Vec<String>,
+    decomposable: bool,
+}
+
+pub fn shell_decision_verdict(d: &ShellDecision) -> Verdict {
+    return verdict_from_value(d.verdict);
+}
+
+pub fn shell_decision_is_allow(d: &ShellDecision) -> bool {
+    return d.verdict == 0;
+}
+
+pub fn shell_decision_is_ask(d: &ShellDecision) -> bool {
+    return d.verdict == 1;
+}
+
+pub fn shell_decision_is_deny(d: &ShellDecision) -> bool {
+    return d.verdict == 2;
+}
+
+pub fn shell_decision_reason(d: &ShellDecision) -> String {
+    return d.reason.clone();
+}
+
+pub fn shell_decision_decomposable(d: &ShellDecision) -> bool {
+    return d.decomposable;
+}
+
+pub fn shell_decision_segment_count(d: &ShellDecision) -> i32 {
+    return d.texts.len();
+}
+
+pub fn shell_segment_verdict_at(d: &ShellDecision, i: i32) -> Verdict {
+    if i < 0 || i >= d.verdicts.len() {
+        return Verdict::Deny;
+    }
+    return verdict_from_value(d.verdicts[i]);
+}
+
+pub fn shell_segment_reason_at(d: &ShellDecision, i: i32) -> String {
+    if i < 0 || i >= d.reasons.len() {
+        return String::from("");
+    }
+    return d.reasons[i].clone();
+}
+
+pub fn shell_segment_command_in(d: &ShellDecision, i: i32) -> String {
+    if i < 0 || i >= d.commands.len() {
+        return String::from("");
+    }
+    return d.commands[i].clone();
+}
+
+// Build the synthetic tool call for one segment.
+fn segment_call(
+    text: &str,
+    command: &str,
+    program: &str,
+    is_root: bool,
+    redirect_write: bool,
+) -> ToolCall {
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(text, &mut flags);
+    let info = analyze_words(&words);
+    let start = info.word_start;
+    let publish = command_is_publish(program, &words, start);
+    let root = is_root || command_is_root(program, &words, start);
+    let dangerous = command_is_dangerous(program, &words, start) || flags[1] != 0;
+    let read_only = command_is_read_only(
+        program,
+        &words,
+        start,
+    ) && !redirect_write && !root && !publish;
+    let mut risk = Risk::Approval;
+    if publish {
+        risk = Risk::Publish;
+    } else if root {
+        risk = Risk::Root;
+    } else if dangerous {
+        risk = Risk::High;
+    } else if read_only {
+        risk = Risk::Low;
+    }
+    let mut c = tool_call("shell", command, risk);
+    c.target = String::from(command);
+    c.alt_target = String::from(text);
+    c.is_shell = true;
+    c.is_write = !read_only;
+    c.is_root = root;
+    c.is_publish = publish;
+    c.is_read_only = read_only;
+    // `find -exec rm ...` / `-execdir`: let deny/ask rules on the
+    // executed command match through the alt target.
+    if program == "find" {
+        let mut j = 0;
+        while j < words.len() {
+            if (&words[j] == "-exec" || &words[j] == "-execdir") && j + 1 < words.len() {
+                c.alt_target = join_words(&words, j + 1);
+            }
+            j += 1;
+        }
+    }
+    return c;
+}
+
+fn segment_is_dangerous(text: &str, program: &str, is_root: bool) -> bool {
+    if is_root {
+        return true;
+    }
+    let mut flags: Vec<i32> = Vec::new();
+    flags.push(0);
+    flags.push(0);
+    let words = tokenize(text, &mut flags);
+    let info = analyze_words(&words);
+    if flags[1] != 0 {
+        return true;
+    }
+    return command_is_dangerous(program, &words, info.word_start);
+}
+
+fn authorize_shell_inner(
+    mode: i32,
+    bypass_disabled: bool,
+    plan_file: &str,
+    scope: &Scope,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    script: &str,
+    depth: i32,
+) -> ShellDecision {
+    let parsed = parse_shell(script);
+    let mut texts: Vec<String> = Vec::new();
+    let mut commands: Vec<String> = Vec::new();
+    let mut verdicts: Vec<i32> = Vec::new();
+    let mut stages: Vec<i32> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+
+    if !parsed.decomposable || depth > 4 {
+        // Whole-script fallback: one conservative verdict for the
+        // complete script, which the approval card must show whole.
+        let mut c = shell_call(script);
+        c.is_write = true;
+        let mut verdict = 1; // Verdict::Ask
+        let mut stage = stage_value(Stage::WholeScript);
+        let mut reason = String::from(
+            "script cannot be decomposed into segments; approving the whole script: ",
+        );
+        reason.push_str(script);
+        if !scope_allows(scope, "shell") {
+            verdict = 2;
+            stage = stage_value(Stage::Scope);
+            reason = String::from("tool 'shell' is outside the scope for this turn");
+        } else {
+            // Hooks fail closed, and a deny rule on the whole text
+            // still denies outright.
+            let mut i = 0;
+            let mut blocked = false;
+            while i < hooks.names.len() {
+                if hooks.outcomes[i] != 0 {
+                    verdict = 2;
+                    stage = stage_value(Stage::Hook);
+                    reason = String::from("hook '");
+                    reason.push_str(&hooks.names[i]);
+                    reason.push_str("' blocked this script (hooks fail closed)");
+                    blocked = true;
+                }
+                i += 1;
+            }
+            if !blocked {
+                i = 0;
+                while i < rules.tools.len() {
+                    if rules.effects[i] == 2 && tool_pattern_matches(
+                        &rules.tools[i],
+                        "shell",
+                    ) && target_matches(&rules.prefixes[i], &script, "") {
+                        verdict = 2;
+                        stage = stage_value(Stage::Rule);
+                        reason = String::from("a deny rule matches this script");
+                    }
+                    i += 1;
+                }
+            }
+            if verdict == 1 && mode == mode_value(Mode::DontAsk) {
+                verdict = 2;
+                stage = stage_value(Stage::ModePolicy);
+                reason = String::from(
+                    "dontAsk mode: undecomposable script cannot be approved headless",
+                );
+            }
+        }
+        let mut w_texts: Vec<String> = Vec::new();
+        let mut w_commands: Vec<String> = Vec::new();
+        let mut w_verdicts: Vec<i32> = Vec::new();
+        let mut w_stages: Vec<i32> = Vec::new();
+        let mut w_reasons: Vec<String> = Vec::new();
+        w_texts.push(String::from(script));
+        w_commands.push(String::from(script));
+        w_verdicts.push(verdict);
+        w_stages.push(stage);
+        w_reasons.push(reason.clone());
+        return ShellDecision {
+            verdict: verdict,
+            reason: reason,
+            texts: w_texts,
+            commands: w_commands,
+            verdicts: w_verdicts,
+            stages: w_stages,
+            reasons: w_reasons,
+            decomposable: false,
+        };
+    }
+
+    if parsed.texts.len() == 0 {
+        let e_texts: Vec<String> = Vec::new();
+        let e_commands: Vec<String> = Vec::new();
+        let e_verdicts: Vec<i32> = Vec::new();
+        let e_stages: Vec<i32> = Vec::new();
+        let e_reasons: Vec<String> = Vec::new();
+        return ShellDecision {
+            verdict: verdict_value(Verdict::Allow),
+            reason: String::from("empty script"),
+            texts: e_texts,
+            commands: e_commands,
+            verdicts: e_verdicts,
+            stages: e_stages,
+            reasons: e_reasons,
+            decomposable: true,
+        };
+    }
+
+    let mut overall = 0;
+    let mut i = 0;
+    while i < parsed.texts.len() {
+        let text = parsed.texts[i].clone();
+        let command = parsed.commands[i].clone();
+        let program = parsed.programs[i].clone();
+        let inner = parsed.inners[i].clone();
+        let is_root = parsed.root_flags[i] != 0;
+        let redirect_write = parsed.redirect_flags[i] != 0;
+        let mut verdict = 1; // Verdict::Ask
+        let mut stage = stage_value(Stage::ModePolicy);
+        let mut reason = String::from("");
+        if inner.len() > 0 {
+            // sh -c '...': authorize the inner script segment by
+            // segment. An outer deny/ask rule on the raw segment
+            // (e.g. deny "bash") still applies; an outer allow rule
+            // never overrides an inner ask.
+            let outer = segment_call(&text, &command, &program, is_root, redirect_write);
+            let outer_target = outer.target.clone();
+            let outer_alt = outer.alt_target.clone();
+            let mut outer_best = -1;
+            let mut j = 0;
+            while j < rules.tools.len() {
+                if tool_pattern_matches(
+                    &rules.tools[j],
+                    "shell",
+                ) && target_matches(&rules.prefixes[j], &outer_target, &outer_alt) {
+                    if rules.effects[j] > outer_best {
+                        outer_best = rules.effects[j];
+                    }
+                }
+                j += 1;
+            }
+            let inner_decision = authorize_shell_inner(
+                mode,
+                bypass_disabled,
+                plan_file,
+                scope,
+                rules,
+                grants,
+                hooks,
+                &inner,
+                depth + 1,
+            );
+            verdict = inner_decision.verdict;
+            stage = stage_value(Stage::WholeScript);
+            reason = String::from("inner script: ");
+            let inner_reason = inner_decision.reason.clone();
+            reason.push_str(&inner_reason);
+            if outer_best == 2 {
+                verdict = 2;
+                stage = stage_value(Stage::Rule);
+                reason = String::from("a deny rule matches this segment");
+            } else if outer_best == 1 && verdict == 0 {
+                verdict = 1;
+                stage = stage_value(Stage::Rule);
+                reason = String::from("an ask rule matches this segment");
+            }
+            if is_root && verdict == 0 {
+                verdict = 1;
+                stage = stage_value(Stage::BypassRefused);
+                reason = String::from("root wrapper around a shell: approval required");
+            }
+            if redirect_write && verdict == 0 && mode != mode_value(Mode::Bypass) {
+                verdict = 1;
+                stage = stage_value(Stage::ModePolicy);
+                reason = String::from("output redirect writes a file: approval required");
+            }
+        } else {
+            let c = segment_call(&text, &command, &program, is_root, redirect_write);
+            let d = authorize_core(
+                mode,
+                bypass_disabled,
+                plan_file,
+                scope,
+                rules,
+                grants,
+                hooks,
+                &c,
+            );
+            verdict = d.verdict;
+            stage = d.stage;
+            reason = d.reason.clone();
+            // Dangerous prefixes always prompt in Ask mode, even
+            // when a rule or grant allowed them. Deny still wins.
+            if verdict == 0 && mode == mode_value(
+                Mode::Ask,
+            ) && segment_is_dangerous(&text, &program, is_root) {
+                verdict = 1;
+                stage = stage_value(Stage::DangerousPrefix);
+                reason = String::from("dangerous command prefix always prompts in ask mode: ");
+                reason.push_str(&command);
+            }
+        }
+        if verdict > overall {
+            overall = verdict;
+        }
+        texts.push(text);
+        commands.push(command);
+        verdicts.push(verdict);
+        stages.push(stage);
+        reasons.push(reason);
+        i += 1;
+    }
+    let mut summary = String::from("shell verdict: ");
+    summary.push_str(&verdict_name(verdict_from_value(overall)));
+    summary.push_str(" (");
+    summary.push_str(&parsed.texts.len().to_string());
+    summary.push_str(" segment(s))");
+    return ShellDecision {
+        verdict: overall,
+        reason: summary,
+        texts: texts,
+        commands: commands,
+        verdicts: verdicts,
+        stages: stages,
+        reasons: reasons,
+        decomposable: true,
+    };
+}
+
+// Authorize a shell script segment by segment under a policy/scope.
+pub fn authorize_shell(
+    p: &Policy,
+    s: &Scope,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    script: &str,
+) -> ShellDecision {
+    let plan_file = p.plan_file.clone();
+    return authorize_shell_inner(
+        p.mode,
+        p.bypass_disabled,
+        &plan_file,
+        s,
+        rules,
+        grants,
+        hooks,
+        script,
+        0,
+    );
+}
+
+// Authorize a shell script inside a turn begun with `begin_turn`.
+pub fn authorize_shell_turn(
+    t: &Turn,
+    rules: &Rules,
+    grants: &Grants,
+    hooks: &Hooks,
+    script: &str,
+) -> ShellDecision {
+    let scope = Scope { allow: clone_strings(&t.scope_allow), deny: clone_strings(&t.scope_deny) };
+    let plan_file = t.plan_file.clone();
+    return authorize_shell_inner(
+        t.mode,
+        t.bypass_disabled,
+        &plan_file,
+        &scope,
+        rules,
+        grants,
+        hooks,
+        script,
+        0,
+    );
+}
+
+// ---------- tests ----------
+
+fn ask_policy() -> Policy {
+    return policy(Mode::Ask);
+}
+
+fn empty_scope() -> Scope {
+    return scope_new();
+}
+
+fn no_rules() -> Rules {
+    return rules_new();
+}
+
+fn no_grants() -> Grants {
+    return grants_new();
+}
+
+fn no_hooks() -> Hooks {
+    return hooks_new();
+}
+
+#[test]
+fn read_only_fast_path_allows_reads_in_ask_mode() {
+    let d = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_allow(&d));
+    assert_eq!(stage_value(decision_stage(&d)), stage_value(Stage::ReadOnlyFastPath));
+}
+
+#[test]
+fn ask_mode_asks_for_writes() {
+    let d = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_ask(&d));
+}
+
+#[test]
+fn deny_beats_allow_regardless_of_order() {
+    let mut rules_a = rules_new();
+    add_rule(&mut rules_a, "edit", "src/", Verdict::Allow, "project");
+    add_rule(&mut rules_a, "edit", "src/", Verdict::Deny, "system");
+    let d_a = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &rules_a,
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&d_a));
+    let mut rules_b = rules_new();
+    add_rule(&mut rules_b, "edit", "src/", Verdict::Deny, "system");
+    add_rule(&mut rules_b, "edit", "src/", Verdict::Allow, "project");
+    let d_b = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &rules_b,
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&d_b));
+}
+
+#[test]
+fn ask_rule_beats_allow_rule_and_grant() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "ls", Verdict::Allow, "user");
+    add_rule(&mut rules, "shell", "ls", Verdict::Ask, "project");
+    let mut grants = grants_new();
+    remember_grant(&mut grants, "shell", "ls");
+    let d = authorize_shell(&ask_policy(), &empty_scope(), &rules, &grants, &no_hooks(), "ls -la");
+    assert!(shell_decision_is_ask(&d));
+}
+
+#[test]
+fn deny_rule_beats_grant_and_bypass() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "edit", "secrets/", Verdict::Deny, "system");
+    let mut grants = grants_new();
+    remember_grant(&mut grants, "edit", "secrets/");
+    let d = authorize(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &rules,
+        &grants,
+        &no_hooks(),
+        &edit_call("secrets/key.pem"),
+    );
+    assert!(decision_is_deny(&d));
+}
+
+#[test]
+fn plan_mode_blocks_writes_but_not_plan_file_or_reads() {
+    let p = policy_plan("PLAN.md");
+    let write = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&write));
+    assert_eq!(stage_value(decision_stage(&write)), stage_value(Stage::PlanGate));
+    let plan_write = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("PLAN.md"),
+    );
+    assert!(decision_is_allow(&plan_write));
+    let read = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_allow(&read));
+}
+
+#[test]
+fn plan_mode_blocks_shell_writes_allows_shell_reads() {
+    let p = policy_plan("PLAN.md");
+    let d = authorize_shell(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "ls && rm -rf build",
+    );
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 0)), 0);
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 1)), 2);
+    assert!(shell_decision_is_deny(&d));
+}
+
+#[test]
+fn bypass_refused_for_root_and_publish() {
+    let p = policy(Mode::Bypass);
+    let root = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &root_call("service restart httpd"),
+    );
+    assert!(decision_is_ask(&root));
+    assert_eq!(stage_value(decision_stage(&root)), stage_value(Stage::BypassRefused));
+    let publish = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &publish_call("git push origin main"),
+    );
+    assert!(decision_is_ask(&publish));
+    let edit = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_allow(&edit));
+}
+
+#[test]
+fn bypass_system_pin_degrades_to_ask() {
+    let mut p = policy(Mode::Bypass);
+    policy_disable_bypass(&mut p);
+    let d = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_ask(&d));
+}
+
+#[test]
+fn publish_never_allowed_by_rule_or_grant() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "*", "", Verdict::Allow, "user");
+    let mut grants = grants_new();
+    remember_grant(&mut grants, "publish", "git push");
+    let d = authorize(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &rules,
+        &grants,
+        &no_hooks(),
+        &publish_call("git push origin main"),
+    );
+    assert!(decision_is_ask(&d));
+    let shell = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &rules,
+        &grants,
+        &no_hooks(),
+        "git push origin main",
+    );
+    assert!(shell_decision_is_ask(&shell));
+}
+
+#[test]
+fn root_standing_rule_allows_narrow_root_action() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "root", "service restart httpd", Verdict::Allow, "user");
+    let ok = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        &root_call("service restart httpd"),
+    );
+    assert!(decision_is_allow(&ok));
+    let other = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        &root_call("service restart sshd"),
+    );
+    assert!(decision_is_ask(&other));
+}
+
+#[test]
+fn hooks_fail_closed_for_writes_not_reads() {
+    let mut hooks = hooks_new();
+    add_hook(&mut hooks, "guard", HookOutcome::Error);
+    let write = authorize(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &hooks,
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&write));
+    assert_eq!(stage_value(decision_stage(&write)), stage_value(Stage::Hook));
+    let read = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &hooks,
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_allow(&read));
+}
+
+#[test]
+fn hook_explicit_deny_blocks_even_reads() {
+    let mut hooks = hooks_new();
+    add_hook(&mut hooks, "guard", HookOutcome::Deny);
+    let read = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &hooks,
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_deny(&read));
+}
+
+#[test]
+fn scope_deny_and_allow_list() {
+    let mut scope = scope_new();
+    scope_allow_tool(&mut scope, "read");
+    scope_allow_tool(&mut scope, "shell");
+    scope_deny_tool(&mut scope, "shell");
+    let shell = authorize(
+        &ask_policy(),
+        &scope,
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &shell_call("ls"),
+    );
+    assert!(decision_is_deny(&shell));
+    assert_eq!(stage_value(decision_stage(&shell)), stage_value(Stage::Scope));
+    let edit = authorize(
+        &ask_policy(),
+        &scope,
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&edit));
+    let read = authorize(
+        &ask_policy(),
+        &scope,
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_allow(&read));
+}
+
+#[test]
+fn resumed_turn_reasserts_current_policy_and_scope() {
+    // A previous turn ran in bypass with a wide scope; the resumed
+    // thread begins a fresh turn from today's ask policy and narrow
+    // scope, and cannot regain the stale wider mode.
+    let wide = begin_turn(&policy(Mode::Bypass), &empty_scope());
+    let before = authorize_turn(
+        &wide,
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_allow(&before));
+    let mut narrow = scope_new();
+    scope_allow_tool(&mut narrow, "read");
+    let resumed = begin_turn(&ask_policy(), &narrow);
+    let after = authorize_turn(
+        &resumed,
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&after));
+    assert_eq!(mode_value(turn_mode(&resumed)), mode_value(Mode::Ask));
+}
+
+#[test]
+fn intersect_scope_never_widens() {
+    let mut parent = scope_new();
+    scope_allow_tool(&mut parent, "read");
+    scope_allow_tool(&mut parent, "edit");
+    let mut child = scope_new();
+    scope_allow_tool(&mut child, "edit");
+    scope_allow_tool(&mut child, "shell");
+    let merged = intersect_scope(&parent, &child);
+    assert!(scope_allows(&merged, "edit"));
+    assert!(!scope_allows(&merged, "read"));
+    assert!(!scope_allows(&merged, "shell"));
+}
+
+#[test]
+fn accept_edits_allows_edits_asks_shell() {
+    let p = policy(Mode::AcceptEdits);
+    let edit = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_allow(&edit));
+    let shell = authorize_shell(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "make build",
+    );
+    assert!(shell_decision_is_ask(&shell));
+    let root = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &root_call("ferra-pkg install ui"),
+    );
+    assert!(decision_is_ask(&root));
+}
+
+#[test]
+fn dont_ask_denies_unapproved_allows_granted() {
+    let p = policy(Mode::DontAsk);
+    let denied = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_deny(&denied));
+    let mut grants = grants_new();
+    remember_grant(&mut grants, "edit", "src/");
+    let allowed = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &grants,
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_allow(&allowed));
+    let read = authorize(
+        &p,
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        &read_call("read", "src/main.fer"),
+    );
+    assert!(decision_is_allow(&read));
+}
+
+#[test]
+fn grant_remember_revoke_and_prefix_boundary() {
+    let mut grants = grants_new();
+    assert!(remember_grant(&mut grants, "edit", "src"));
+    assert!(!remember_grant(&mut grants, "edit", "src"));
+    assert_eq!(grant_count(&grants), 1);
+    let inside = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &grants,
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_allow(&inside));
+    let sibling = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &grants,
+        &no_hooks(),
+        &edit_call("src2/main.fer"),
+    );
+    assert!(decision_is_ask(&sibling));
+    assert!(revoke_grant(&mut grants, "edit", "src"));
+    assert!(!revoke_grant(&mut grants, "edit", "src"));
+    let after = authorize(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &grants,
+        &no_hooks(),
+        &edit_call("src/main.fer"),
+    );
+    assert!(decision_is_ask(&after));
+}
+
+#[test]
+fn segment_split_verdicts_ls_and_rm() {
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "ls && rm -rf /",
+    );
+    assert_eq!(shell_decision_segment_count(&d), 2);
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 0)), 0);
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 1)), 1);
+    assert!(shell_decision_is_ask(&d));
+}
+
+#[test]
+fn segment_deny_rule_blocks_only_that_segment() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "rm", Verdict::Deny, "system");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        "ls && rm -rf /tmp/x",
+    );
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 0)), 0);
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 1)), 2);
+    assert!(shell_decision_is_deny(&d));
+}
+
+#[test]
+fn quoted_operators_do_not_split() {
+    let parsed = parse_shell("echo \"a && b\" && echo 'c;d|e'");
+    assert!(shell_decomposable(&parsed));
+    assert_eq!(shell_segment_count(&parsed), 2);
+    assert_eq!(&shell_segment_command_at(&parsed, 0), "echo a && b");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "echo \"rm -rf / ; shutdown\"",
+    );
+    assert!(shell_decision_is_allow(&d));
+}
+
+#[test]
+fn wrapper_hidden_rm_is_caught() {
+    assert_eq!(&strip_wrappers("sudo rm -rf /tmp/x"), "rm -rf /tmp/x");
+    assert_eq!(&strip_wrappers("env FOO=1 timeout 5 xargs rm"), "rm");
+    assert_eq!(&command_program("/bin/rm -rf /tmp/x"), "rm");
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "rm", Verdict::Deny, "system");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        "sudo env FOO=1 /bin/rm -rf /tmp/x",
+    );
+    assert!(shell_decision_is_deny(&d));
+    let asked = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "timeout 10 nice -n 5 rm file",
+    );
+    assert!(shell_decision_is_ask(&asked));
+}
+
+#[test]
+fn sudo_is_root_and_bypass_refused() {
+    let parsed = parse_shell("sudo ls /root");
+    assert!(shell_segment_is_root_at(&parsed, 0));
+    let d = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "sudo ls /root",
+    );
+    assert!(shell_decision_is_ask(&d));
+    let plain = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "rm -rf build",
+    );
+    assert!(shell_decision_is_allow(&plain));
+}
+
+#[test]
+fn dangerous_prefix_always_asks_in_ask_mode() {
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "rm", Verdict::Allow, "user");
+    let mut grants = grants_new();
+    remember_grant(&mut grants, "shell", "chmod");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &grants,
+        &no_hooks(),
+        "rm -rf build && chmod 777 run.sh",
+    );
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 0)), 1);
+    assert_eq!(verdict_value(shell_segment_verdict_at(&d, 1)), 1);
+    // In acceptEdits the same grant covers chmod (not an edit, so
+    // without the grant it would ask; the always-prompt rule is
+    // specific to Ask mode).
+    let e = authorize_shell(
+        &policy(Mode::AcceptEdits),
+        &empty_scope(),
+        &no_rules(),
+        &grants,
+        &no_hooks(),
+        "chmod 777 run.sh",
+    );
+    assert!(shell_decision_is_allow(&e));
+}
+
+#[test]
+fn pipes_and_semicolons_split() {
+    let parsed = parse_shell("cat log.txt | grep error ; wc -l log.txt || echo missing & ls");
+    assert!(shell_decomposable(&parsed));
+    assert_eq!(shell_segment_count(&parsed), 5);
+    assert_eq!(&shell_segment_operator_at(&parsed, 1), "|");
+    assert_eq!(&shell_segment_operator_at(&parsed, 3), "||");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "cat log.txt | grep error",
+    );
+    assert!(shell_decision_is_allow(&d));
+}
+
+#[test]
+fn undecomposable_script_asks_whole() {
+    let scripts = "echo $(rm -rf /tmp/x)";
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        scripts,
+    );
+    assert!(!shell_decision_decomposable(&d));
+    assert!(shell_decision_is_ask(&d));
+    let backtick = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "echo `whoami`",
+    );
+    assert!(shell_decision_is_ask(&backtick));
+    let heredoc = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "cat <<EOF\nhello\nEOF",
+    );
+    assert!(shell_decision_is_ask(&heredoc));
+    let loop_script = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "for f in *.tmp; do rm $f; done",
+    );
+    assert!(shell_decision_is_ask(&loop_script));
+    let headless = authorize_shell(
+        &policy(Mode::DontAsk),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "echo $(date)",
+    );
+    assert!(shell_decision_is_deny(&headless));
+}
+
+#[test]
+fn sh_dash_c_recurses_into_inner_script() {
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "bash -c 'ls && rm -rf /tmp/x'",
+    );
+    assert!(shell_decision_is_ask(&d));
+    let ok = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "sh -c 'ls -la'",
+    );
+    assert!(shell_decision_is_allow(&ok));
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "bash", Verdict::Deny, "system");
+    let denied = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        "bash -c 'ls'",
+    );
+    assert!(shell_decision_is_deny(&denied));
+}
+
+#[test]
+fn redirect_write_asks_read_redirect_allows() {
+    let write = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "echo hello > out.txt",
+    );
+    assert!(shell_decision_is_ask(&write));
+    let append = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "ls >> listing.txt",
+    );
+    assert!(shell_decision_is_ask(&append));
+    let read = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "grep error < log.txt",
+    );
+    assert!(shell_decision_is_allow(&read));
+    let dev = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "echo x > /dev/sda",
+    );
+    assert!(shell_decision_is_ask(&dev));
+    assert!(is_dangerous_command("echo x > /dev/sda"));
+}
+
+#[test]
+fn git_reads_allow_commit_asks_push_is_publish() {
+    let status = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "git status && git diff",
+    );
+    assert!(shell_decision_is_allow(&status));
+    let commit = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "git commit -m fix",
+    );
+    assert!(shell_decision_is_ask(&commit));
+    let push = authorize_shell(
+        &policy(Mode::AcceptEdits),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "git push",
+    );
+    assert!(shell_decision_is_ask(&push));
+}
+
+#[test]
+fn find_exec_rm_is_dangerous_and_rule_visible() {
+    assert!(is_dangerous_command("find . -name '*.tmp' -exec rm {} ;"));
+    let mut rules = rules_new();
+    add_rule(&mut rules, "shell", "rm", Verdict::Deny, "system");
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &rules,
+        &no_grants(),
+        &no_hooks(),
+        "find . -exec rm {} +",
+    );
+    assert!(shell_decision_is_deny(&d));
+    let plain = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "find . -name '*.fer'",
+    );
+    assert!(shell_decision_is_allow(&plain));
+}
+
+#[test]
+fn classification_helpers() {
+    assert!(is_read_only_command("ls -la"));
+    assert!(is_read_only_command("env FOO=1 grep x file"));
+    assert!(!is_read_only_command("sudo ls"));
+    assert!(!is_read_only_command("curl https://example.com"));
+    assert!(!is_read_only_command("some-unknown-tool --go"));
+    assert!(is_dangerous_command("kill -9 1234"));
+    assert!(is_dangerous_command("xargs rm"));
+    assert!(!is_dangerous_command("ls -la"));
+}
+
+#[test]
+fn unknown_program_asks_in_ask_mode() {
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "frobnicate --all",
+    );
+    assert!(shell_decision_is_ask(&d));
+}
+
+#[test]
+fn empty_and_comment_free_scripts() {
+    let d = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "   ",
+    );
+    assert!(shell_decision_is_allow(&d));
+    assert_eq!(shell_decision_segment_count(&d), 0);
+    let dangling = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "ls &&",
+    );
+    assert!(shell_decision_is_ask(&dangling));
+}
+
+#[test]
+fn decision_reason_prompt_and_audit_json() {
+    let c = root_call("service restart httpd");
+    let d = authorize(&ask_policy(), &empty_scope(), &no_rules(), &no_grants(), &no_hooks(), &c);
+    assert!(decision_reason(&d).len() > 0);
+    let prompt = approval_prompt(&d, &c);
+    assert!(prompt.contains("service restart httpd"));
+    assert!(prompt.contains("risk=root"));
+    let audit = decision_audit_json(&d, &c);
+    assert!(audit.contains("\"verdict\":\"ask\""));
+    assert!(audit.contains("\"stage\":\"mode-policy\""));
+}
+
+#[test]
+fn mode_parse_and_names() {
+    let mut m = Mode::Ask;
+    assert!(parse_mode("acceptEdits", &mut m));
+    assert_eq!(mode_value(m), mode_value(Mode::AcceptEdits));
+    let mut m2 = Mode::Ask;
+    assert!(parse_mode(" dont-ask ", &mut m2));
+    assert_eq!(mode_value(m2), mode_value(Mode::DontAsk));
+    let mut m3 = Mode::Ask;
+    assert!(!parse_mode("yolo", &mut m3));
+    assert_eq!(&mode_name(Mode::Plan), "plan");
+    assert_eq!(&verdict_name(Verdict::Deny), "deny");
+    assert_eq!(verdict_value(stronger(Verdict::Allow, Verdict::Ask)), 1);
+    assert_eq!(verdict_value(stronger(Verdict::Ask, Verdict::Deny)), 2);
+}
+
+#[test]
+fn service_and_package_root_classification() {
+    let status = authorize_shell(
+        &ask_policy(),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "service httpd status",
+    );
+    assert!(shell_decision_is_allow(&status));
+    let restart = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "service httpd restart",
+    );
+    assert!(shell_decision_is_ask(&restart));
+    let install = authorize_shell(
+        &policy(Mode::Bypass),
+        &empty_scope(),
+        &no_rules(),
+        &no_grants(),
+        &no_hooks(),
+        "ferra-pkg install ui",
+    );
+    assert!(shell_decision_is_ask(&install));
+}

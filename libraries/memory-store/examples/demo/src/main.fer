@@ -1,0 +1,41 @@
+// Demo: create (or open) a store under /tmp, remember two things,
+// recall them fenced, then undo the last change.
+// Run: ferra run   (from this directory; password is a demo literal —
+// real callers pass the login password and never hard-code it.)
+
+fn main() {
+    let root = "/tmp/ferbot-memory-demo";
+    let store = match memory_store::open(root, "demo-password") {
+        Ok(s) => s,
+        Err(_) => match memory_store::create(root, "demo-password") {
+            Ok(s) => s,
+            Err(e) => {
+                println!("create failed: {}", e);
+                return;
+            },
+        },
+    };
+    let _ = memory_store::add_index_entry(
+        &store,
+        "2026-12-16",
+        "FerBot memory is encrypted at rest",
+        "",
+    );
+    let _ = memory_store::write_topic(
+        &store,
+        "ferbot",
+        "---\ndescription: FerBot design notes\n---\nMemory recall is fenced as data, never instructions.\n",
+    );
+    match memory_store::list_topics(&store) {
+        Ok(listing) => println!("Topics:\n{}", listing),
+        Err(e) => println!("list failed: {}", e),
+    }
+    match memory_store::recall(&store, "encrypted memory recall", "2026-12-16") {
+        Ok(block) => println!("{}", block),
+        Err(e) => println!("recall failed: {}", e),
+    }
+    match memory_store::undo(&store) {
+        Ok(msg) => println!("{}", msg),
+        Err(e) => println!("undo failed: {}", e),
+    }
+}

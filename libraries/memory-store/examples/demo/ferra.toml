@@ -1,0 +1,11 @@
+[package]
+name = "memory-store-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+memory-store = { path = "../.." }
+
+[[bin]]
+name = "demo"
+path = "src/main.fer"

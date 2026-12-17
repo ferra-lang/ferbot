@@ -1,0 +1,58 @@
+// sse example: stream server-sent events from a gateway-
+// shaped endpoint (POST JSON, chunked SSE response).
+// Usage: ferra run -- [url] [ca-pem-file]
+// Default targets the mock-gateway example on 127.0.0.1:18099.
+fn main() {
+    let args = std::env::args();
+    let url = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("http://127.0.0.1:18099/v1/chat/completions")
+    };
+    let mut client = https_client::new_client();
+    if args.len() > 2 {
+        // Optional CA bundle file (e.g. a local test CA).
+        match std::fs::read_to_string(&args[2].clone()) {
+            Ok(pem) => {
+                client.ca_pem = pem;
+            }
+            Err(e) => {
+                eprintln!("cannot read CA file: {}", e);
+                return;
+            },
+        }
+    }
+    let mut req = https_client::post_json_request(
+        &url,
+        "{\"model\":\"mock\",\"stream\":true,\"messages\":[]}",
+    );
+    match https_client::add_header(&mut req, "authorization", "Bearer demo-key") {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln!("header: {}", e);
+            return;
+        },
+    }
+    let mut stream = https_client::open(&mut client, &req);
+    if stream.error.len() > 0 {
+        eprintln!("open failed: {}", stream.error);
+        return;
+    }
+    println!("status: {} final_url: {}", stream.status, stream.final_url);
+    loop {
+        match stream.next_sse_event() {
+            Ok(ev) => {
+                if ev.kind == https_client::SSE_EOF {
+                    println!("stream ended");
+                    break;
+                }
+                println!("event={} id={} data={}", ev.event, ev.id, ev.data);
+            }
+            Err(e) => {
+                eprintln!("stream error: {}", e);
+                break;
+            },
+        }
+    }
+    stream.close_stream();
+}

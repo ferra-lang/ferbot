@@ -1,0 +1,8 @@
+[package]
+name = "https-client-mock-gateway-example"
+version = "0.1.0"
+edition = "1"
+
+[[bin]]
+name = "mock-gateway"
+path = "src/main.fer"

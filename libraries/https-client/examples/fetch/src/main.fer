@@ -1,0 +1,51 @@
+// fetch example: buffered GET (default https://api.github.com/).
+// Note: https://example.com/ currently fails in the tls
+// package, which rejects certificate chains longer than
+// 3 presented certs (example.com presents 4).
+// Usage: ferra run -- [url] [ca-pem-file]
+fn main() {
+    let args = std::env::args();
+    let url = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("https://api.github.com/")
+    };
+    let mut client = https_client::new_client();
+    if args.len() > 2 {
+        // Optional CA bundle file (e.g. a local test CA).
+        match std::fs::read_to_string(&args[2].clone()) {
+            Ok(pem) => {
+                client.ca_pem = pem;
+            }
+            Err(e) => {
+                eprintln!("cannot read CA file: {}", e);
+                return;
+            },
+        }
+    }
+    client.total_timeout_ms = 30000;
+    match https_client::get(&mut client, &url) {
+        Ok(resp) => {
+            println!("status: {} {}", resp.status, resp.reason);
+            println!("final_url: {}", resp.final_url);
+            println!("redirects: {}", resp.redirects);
+            println!("tls_used: {} alpn: {}", resp.tls_used, resp.alpn);
+            println!(
+                "content-type: {}",
+                https_client::response_header(&resp, "content-type"),
+            );
+            println!("body_bytes: {}", resp.body.len());
+            let body = https_client::response_body_string(&resp);
+            let mut shown = String::from("");
+            let mut i = 0;
+            while i < body.len() && i < 200 {
+                shown.push(body[i]);
+                i += 1;
+            }
+            println!("body_prefix: {}", shown);
+        }
+        Err(e) => {
+            eprintln!("fetch failed: {}", e);
+        },
+    }
+}

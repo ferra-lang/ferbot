@@ -1,0 +1,10 @@
+[package]
+name = "memory-store"
+version = "0.2.0"
+edition = "1"
+
+[dependencies]
+crypto = { path = "../../../ferra-ecosystem/crypto" }
+datetime = { path = "../../../ferra-ecosystem/datetime" }
+
+[lib]

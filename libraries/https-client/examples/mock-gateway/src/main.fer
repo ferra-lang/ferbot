@@ -1,0 +1,88 @@
+// mock-gateway example: a tiny plain-HTTP server that
+// answers POST /v1/chat/completions with a chunked SSE
+// stream (events deliberately split across chunks), so the
+// sse example can run locally without a real gateway.
+// Serves requests until killed. Port 18099.
+fn read_request(stream: &mut TcpStream) -> String {
+    let _ = (*stream).set_read_timeout(5000);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match (*stream).read_up_to(4096) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break;
+                }
+                let mut i = 0;
+                while i < chunk.len() {
+                    buf.push(chunk[i]);
+                    i += 1;
+                }
+                // Stop once the head and a small JSON body
+                // have arrived (demo-grade parsing).
+                if buf.len() > 4 {
+                    let mut seen = 0;
+                    let mut j = 0;
+                    while j + 3 < buf.len() {
+                        if (buf[j] as i32) == 13 && (buf[j + 1] as i32) == 10 && (buf[j + 2] as i32) == 13 && (buf[j + 3] as i32) == 10 {
+                            seen = j + 4;
+                        }
+                        j += 1;
+                    }
+                    if seen > 0 && buf.len() > seen {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                break;
+            },
+        }
+    }
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < buf.len() {
+        out.push(buf[i] as char);
+        i += 1;
+    }
+    return out;
+}
+
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18099") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("bind failed: {}", e);
+            return;
+        },
+    };
+    println!("mock gateway on http://127.0.0.1:18099");
+    loop {
+        let mut stream = match listener.accept() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("accept failed: {}", e);
+                return;
+            },
+        };
+        let req = read_request(&mut stream);
+        let mut first_line = String::from("");
+        let mut i = 0;
+        while i < req.len() && (req[i] as i32) != 13 {
+            first_line.push(req[i]);
+            i += 1;
+        }
+        println!("request: {}", first_line);
+        let _ = stream.write_all_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        // Events split across chunk boundaries on purpose.
+        let _ = stream.write_all_str("10\r\ndata: {\"delta\":\"\r\n");
+        std::thread::sleep(50);
+        let _ = stream.write_all_str("10\r\nhello \"}\n\ndata: \r\n");
+        std::thread::sleep(50);
+        let _ = stream.write_all_str("13\r\n{\"delta\":\"world\"}\n\n\r\n");
+        std::thread::sleep(50);
+        let _ = stream.write_all_str("e\r\ndata: [DONE]\n\n\r\n");
+        let _ = stream.write_all_str("0\r\n\r\n");
+    }
+}

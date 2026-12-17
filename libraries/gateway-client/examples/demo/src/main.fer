@@ -1,0 +1,95 @@
+// gateway-client demo — mock transport only: no network, no real
+// API key. Shows the internal contract end to end: build a
+// request with a tool, chat (OpenAI-compatible), stream
+// (Anthropic-compatible), fold events into a response, and print
+// usage/cost plus a redacted log line. External code reads
+// results through the accessor functions (struct fields are
+// package-private in Ferra).
+
+fn main() {
+    let prices = gateway_client::default_price_table();
+    let mut usage = gateway_client::new_usage();
+
+    // --- non-streaming, OpenAI-compatible wire format ---
+    let client = gateway_client::new_client(
+        gateway_client::FORMAT_OPENAI,
+        "https://gateway.example/v1",
+        "sk-demo-not-a-real-key",
+    );
+    println!("{}", gateway_client::client_debug(&client));
+    let mut req = gateway_client::new_request("gpt-4o-mini");
+    gateway_client::set_system(&mut req, "You are FerBot.");
+    gateway_client::add_user(&mut req, "weather in Saigon?");
+    gateway_client::add_tool(
+        &mut req,
+        "get_weather",
+        "Get weather for a city",
+        "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+    );
+    let body = "{\"model\":\"gpt-4o-mini\",\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Saigon\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}";
+    let mut transport = gateway_client::mock_transport(200, body);
+    let mut resp = gateway_client::new_response();
+    match gateway_client::chat(&client, &mut transport, &req, &prices, &mut usage, &mut resp) {
+        Ok(()) => {} Err(e) => {
+            println!("chat failed: {}", e);
+            return;
+        },
+    }
+    println!(
+        "finish={} tool={} args={}",
+        gateway_client::response_finish_reason(&resp),
+        gateway_client::response_tool_name(&resp, 0),
+        gateway_client::response_tool_args(&resp, 0),
+    );
+    println!(
+        "{}",
+        gateway_client::call_log_line(
+            &client,
+            "gpt-4o-mini",
+            gateway_client::response_input_tokens(&resp),
+            gateway_client::response_output_tokens(&resp),
+            gateway_client::usage_cost_micro(&usage),
+        ),
+    );
+
+    // --- streaming, Anthropic-compatible wire format ---
+    let client2 = gateway_client::new_client(
+        gateway_client::FORMAT_ANTHROPIC,
+        "https://gateway.example/v1",
+        "sk-demo-not-a-real-key",
+    );
+    let mut req2 = gateway_client::new_request("claude-haiku-4-5");
+    gateway_client::set_stream(&mut req2, true);
+    gateway_client::add_user(&mut req2, "say hi");
+    let stream_body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi \"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Dat\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n";
+    let mut transport2 = gateway_client::mock_transport(200, stream_body);
+    let mut ev = gateway_client::new_events();
+    match gateway_client::chat_stream(
+        &client2,
+        &mut transport2,
+        &req2,
+        &prices,
+        &mut usage,
+        &mut ev,
+    ) {
+        Ok(()) => {} Err(e) => {
+            println!("stream failed: {}", e);
+            return;
+        },
+    }
+    let mut resp2 = gateway_client::new_response();
+    gateway_client::events_to_response(&ev, &mut resp2);
+    println!(
+        "streamed text={} finish={} events={}",
+        gateway_client::response_text(&resp2),
+        gateway_client::response_finish_reason(&resp2),
+        gateway_client::events_count(&ev),
+    );
+    println!(
+        "total: requests={} input={} output={} cost={}",
+        gateway_client::usage_requests(&usage),
+        gateway_client::usage_input_tokens(&usage),
+        gateway_client::usage_output_tokens(&usage),
+        gateway_client::format_micro(gateway_client::usage_cost_micro(&usage)),
+    );
+}

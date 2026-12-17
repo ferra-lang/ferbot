@@ -1,0 +1,2645 @@
+// gateway-client — FerBot's model gateway client, pure Ferra.
+//
+// One internal contract (request / response / stream events /
+// usage) with two wire adapters:
+//
+//   FORMAT_OPENAI    POST {base}/chat/completions
+//   FORMAT_ANTHROPIC POST {base}/messages
+//
+// Transport is deliberately decoupled from the adapters.
+// `encode_request` turns a `Request` into a `WireRequest`
+// (method, URL, headers, JSON body); `decode_response` /
+// `decode_stream` turn a status + body back into the internal
+// contract. Anything that can POST bytes and return bytes can
+// carry the traffic:
+//
+//   * `mock_transport`  — canned replies, captures the request;
+//     used by every test in this file. No network, no real key.
+//   * `http_transport`  — plain HTTP/1.1 over `std::net`
+//     (chunked responses decoded). For local gateways only.
+//   * the sibling `https-client` library (built in parallel):
+//     it does NOT need to implement a trait here. It calls
+//     `encode_request`, performs the HTTPS POST itself with the
+//     wire headers/body, then hands status + body to
+//     `decode_response` (or feeds SSE chunks to `SseParser`).
+//     See README "Plugging in https-client".
+//
+// Why not a `Transport` trait? Ferra v4.9 cannot call a trait
+// method through a generic bound (`fn f<T: Transport>(t: &mut T)`
+// fails with "type `T` has no method"), trait objects are
+// single-slot only (a transport struct holding `Vec`s does not
+// fit), and there are no closures / function values. So the
+// transport is a kind-tagged struct, the same pattern the
+// ecosystem `http` Router and `web` App use. The ecosystem
+// `http` package is server-side only (`read_request` /
+// `write_response`, no client API), so the HTTP transport here
+// is written directly on `std::net`, like the `git` package's
+// remote client.
+//
+// Secrets: the API key lives only in `Client.api_key` and in the
+// one auth header of a `WireRequest`. Every debug string, log
+// line and error message this library produces is passed
+// through `redact`, which scrubs the exact key (and any
+// `Bearer ...` token) before it can reach a log. Tests below
+// prove a sentinel key never appears in those outputs.
+//
+// Money is integer micro-USD (1 USD = 1_000_000) end to end:
+// Ferra has no float formatting, and integer accounting does not
+// drift. Prices are micro-USD per million tokens.
+//
+// Data layout: columnar structs (parallel `Vec`s), because
+// `Vec<struct>` is unsupported and recursive types are banned —
+// the same shape as the ecosystem `json` arena.
+
+pub const FORMAT_OPENAI: i32 = 0;
+
+pub const FORMAT_ANTHROPIC: i32 = 1;
+
+pub const ROLE_SYSTEM: i32 = 0;
+
+pub const ROLE_USER: i32 = 1;
+
+pub const ROLE_ASSISTANT: i32 = 2;
+
+pub const ROLE_TOOL: i32 = 3;
+
+pub const EVENT_TEXT: i32 = 0; // texts[i] = text delta
+pub const EVENT_TOOL_CALL: i32 = 1; // tool delta (id/name/args fragment)
+pub const EVENT_USAGE: i32 = 2; // usage totals updated on Events
+pub const EVENT_DONE: i32 = 3; // stream finished, finish_reason set
+pub const EVENT_ERROR: i32 = 4; // texts[i] = provider error message
+
+pub const TRANSPORT_MOCK: i32 = 0;
+
+pub const TRANSPORT_HTTP: i32 = 1;
+
+// ----------------------------------------------------------------
+// small string helpers (Ferra 4.9 has no string slicing)
+// ----------------------------------------------------------------
+
+fn sub(s: &str, a: i32, b: i32) -> String {
+    let mut out = String::from("");
+    let mut i = a;
+    let end = if b > s.len() {
+        s.len()
+    } else {
+        b
+    };
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn replace_all(s: &str, needle: &str, replacement: &str) -> String {
+    if needle.len() == 0 {
+        return String::from(s);
+    }
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let mut matched = i + needle.len() <= s.len();
+        let mut j = 0;
+        while matched && j < needle.len() {
+            if s[i + j] != needle[j] {
+                matched = false;
+            }
+            j += 1;
+        }
+        if matched {
+            out.push_str(replacement);
+            i += needle.len();
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// Scrub secrets out of text that may be logged or shown.
+// Removes every occurrence of `secret` (when non-empty) and any
+// `Bearer <token>` run, replacing them with `***`.
+pub fn redact(text: &str, secret: &str) -> String {
+    let mut out = String::from(text);
+    if secret.len() > 0 {
+        out = replace_all(&out, secret, "***");
+    }
+    // Bearer tokens: "Bearer abc123..." up to whitespace/quote.
+    let mut result = String::from("");
+    let mut i = 0;
+    while i < out.len() {
+        if i + 7 <= out.len() && sub(&out, i, i + 7) == "Bearer " {
+            result.push_str("Bearer ***");
+            i += 7;
+            while i < out.len() {
+                let c = out[i];
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' || c == '\'' {
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            result.push(out[i]);
+            i += 1;
+        }
+    }
+    return result;
+}
+
+fn parse_i64(s: &str) -> i64 {
+    let t = s.trim();
+    let mut i = 0;
+    let mut neg = false;
+    if t.len() > 0 && t[0] == '-' {
+        neg = true;
+        i = 1;
+    }
+    let mut n: i64 = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c < '0' || c > '9' {
+            break;
+        }
+        n = n * 10 + (c as i64 - 48);
+        i += 1;
+    }
+    if neg {
+        return -n;
+    }
+    return n;
+}
+
+// -1 when the text is not a non-empty hex number.
+fn parse_hex(s: &str) -> i32 {
+    let t = s.trim();
+    if t.len() == 0 {
+        return -1;
+    }
+    let mut n: i32 = 0;
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        let mut d: i32 = -1;
+        if c >= '0' && c <= '9' {
+            d = c as i32 - 48;
+        } else if c >= 'a' && c <= 'f' {
+            d = c as i32 - 87;
+        } else if c >= 'A' && c <= 'F' {
+            d = c as i32 - 55;
+        }
+        if d < 0 {
+            // chunk extensions ("1a; ext") end the size; anything
+            // else non-hex makes the size invalid.
+            if c == ';' && i > 0 {
+                break;
+            }
+            return -1;
+        }
+        n = n * 16 + d;
+        i += 1;
+    }
+    return n;
+}
+
+// temperature_milli (700 = 0.7) rendered as a JSON number.
+fn milli_text(milli: i32) -> String {
+    let whole = milli / 1000;
+    let mut frac = milli % 1000;
+    if frac < 0 {
+        frac = -frac;
+    }
+    if frac == 0 {
+        return format!("{}", whole);
+    }
+    let mut digits = String::from("");
+    let mut place = 100;
+    while place >= 1 {
+        digits.push(((frac / place) % 10 + 48) as char);
+        place = place / 10;
+    }
+    // trim trailing zeros
+    let mut end = digits.len();
+    while end > 0 && digits[end - 1] == '0' {
+        end -= 1;
+    }
+    return format!("{}.{}", whole, sub(&digits, 0, end));
+}
+
+// micro-USD -> "$1.234567" (sign-aware, always 6 decimals).
+pub fn format_micro(micro: i64) -> String {
+    let mut v = micro;
+    let mut sign = "";
+    if v < 0 {
+        sign = "-";
+        v = -v;
+    }
+    let whole = v / 1000000;
+    let frac = v % 1000000;
+    let mut digits = String::from("");
+    let mut place: i64 = 100000;
+    while place >= 1 {
+        digits.push(((frac / place) % 10 + 48) as char);
+        place = place / 10;
+    }
+    return format!("{}${}.{}", sign, whole, digits);
+}
+
+// Ferra 4.9/4.10 miscompiles borrowing a String struct field
+// (garbage length -> OOM/segfault; verified with a minimal
+// probe), while borrowing a local or a Vec element is fine.
+// So field strings are cloned into locals / owned parameters
+// before borrowing. Do not "simplify" these back.
+fn esc(s: String) -> String {
+    return json::escape(&s);
+}
+
+fn valid_json(text: &str) -> bool {
+    let mut doc = json::null();
+    match json::parse(text, &mut doc) {
+        Ok(()) => return true,
+        Err(_) => return false,
+    }
+}
+
+// Serialise one subtree of a parsed json arena back to text.
+// (The json package only serialises a whole document; Anthropic
+// tool_use `input` objects need subtree serialisation.)
+fn json_subtree(doc: &json::Json, idx: i32) -> String {
+    let k = json::kind(doc, idx);
+    if k == 0 {
+        return String::from("null");
+    }
+    if k == 1 {
+        if json::as_bool(doc, idx) {
+            return String::from("true");
+        }
+        return String::from("false");
+    }
+    if k == 2 {
+        if json::is_int(doc, idx) {
+            return format!("{}", json::as_i64(doc, idx));
+        }
+        return format!("{}", json::as_f64(doc, idx));
+    }
+    if k == 3 {
+        return json::escape(&json::as_string(doc, idx));
+    }
+    if k == 4 {
+        let mut out = String::from("[");
+        let n = json::len(doc, idx);
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                out.push_str(",");
+            }
+            out.push_str(&json_subtree(doc, json::child_at(doc, idx, i)));
+            i += 1;
+        }
+        out.push_str("]");
+        return out;
+    }
+    if k == 5 {
+        let mut out = String::from("{");
+        // object children: walk via key_at is O(n^2) but tool
+        // inputs are small; child lookup by key is the public API.
+        let n = json::len(doc, idx);
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                out.push_str(",");
+            }
+            let key = json::key_at(doc, idx, i);
+            out.push_str(&json::escape(&key));
+            out.push_str(":");
+            out.push_str(&json_subtree(doc, json::child(doc, idx, &key)));
+            i += 1;
+        }
+        out.push_str("}");
+        return out;
+    }
+    return String::from("null");
+}
+
+fn jstr(doc: &json::Json, idx: i32, key: &str) -> String {
+    let c = json::child(doc, idx, key);
+    if c < 0 {
+        return String::from("");
+    }
+    return json::as_string(doc, c);
+}
+
+fn jint(doc: &json::Json, idx: i32, key: &str) -> i64 {
+    let c = json::child(doc, idx, key);
+    if c < 0 {
+        return 0;
+    }
+    if json::is_int(doc, c) {
+        return json::as_i64(doc, c);
+    }
+    return json::as_f64(doc, c) as i64;
+}
+
+// ----------------------------------------------------------------
+// internal contract: client, request, response, events
+// ----------------------------------------------------------------
+
+pub struct Client {
+    format: i32,
+    base_url: String, // e.g. "https://gateway.example/v1" (no trailing /)
+    api_key: String, // secret: never logged, see redact()
+    anthropic_version: String, // "2023-06-01"
+}
+
+pub fn new_client(format: i32, base_url: &str, api_key: &str) -> Client {
+    let mut base = String::from(base_url);
+    while base.len() > 0 && base[base.len() - 1] == '/' {
+        base = sub(&base, 0, base.len() - 1);
+    }
+    return Client {
+        format: format,
+        base_url: base,
+        api_key: String::from(api_key),
+        anthropic_version: String::from("2023-06-01"),
+    };
+}
+
+pub fn format_name(format: i32) -> String {
+    if format == FORMAT_ANTHROPIC {
+        return String::from("anthropic");
+    }
+    return String::from("openai");
+}
+
+// Redacted one-line description, safe for logs.
+pub fn client_debug(client: &Client) -> String {
+    let key_state = if client.api_key.len() > 0 {
+        "set"
+    } else {
+        "unset"
+    };
+    return format!(
+        "gateway-client format={} base={} api_key={}",
+        format_name(client.format),
+        client.base_url,
+        key_state,
+    );
+}
+
+// One conversation turn set. Messages are columnar rows;
+// an assistant tool call is a ROLE_ASSISTANT row with
+// tool_names[i] non-empty (texts[i] may hold accompanying text
+// on the first such row); consecutive tool-call rows are grouped
+// into one wire message. A tool result is a ROLE_TOOL row with
+// tool_call_ids[i] set to the call it answers.
+pub struct Request {
+    model: String,
+    system: String,
+    max_tokens: i32, // 0 = unset (Anthropic then defaults to 1024)
+    temperature_milli: i32, // -1 = unset; 700 = 0.7
+    stream: bool,
+    roles: Vec<i32>,
+    texts: Vec<String>,
+    tool_call_ids: Vec<String>,
+    tool_names: Vec<String>,
+    tool_args: Vec<String>, // JSON object text per tool-call row
+    def_names: Vec<String>, // tool definitions offered to the model
+    def_descriptions: Vec<String>,
+    def_schemas: Vec<String>, // JSON Schema object text
+}
+
+pub fn new_request(model: &str) -> Request {
+    let roles: Vec<i32> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let ids: Vec<String> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    let dn: Vec<String> = Vec::new();
+    let dd: Vec<String> = Vec::new();
+    let ds: Vec<String> = Vec::new();
+    return Request {
+        model: String::from(model),
+        system: String::from(""),
+        max_tokens: 0,
+        temperature_milli: -1,
+        stream: false,
+        roles: roles,
+        texts: texts,
+        tool_call_ids: ids,
+        tool_names: names,
+        tool_args: args,
+        def_names: dn,
+        def_descriptions: dd,
+        def_schemas: ds,
+    };
+}
+
+fn push_row(req: &mut Request, role: i32, text: &str, id: &str, name: &str, args: &str) {
+    req.roles.push(role);
+    req.texts.push(String::from(text));
+    req.tool_call_ids.push(String::from(id));
+    req.tool_names.push(String::from(name));
+    req.tool_args.push(String::from(args));
+}
+
+pub fn set_system(req: &mut Request, system: &str) {
+    req.system = String::from(system);
+}
+
+pub fn add_user(req: &mut Request, text: &str) {
+    push_row(&mut *req, ROLE_USER, text, "", "", "");
+}
+
+pub fn add_assistant(req: &mut Request, text: &str) {
+    push_row(&mut *req, ROLE_ASSISTANT, text, "", "", "");
+}
+
+pub fn add_assistant_tool_call(req: &mut Request, id: &str, name: &str, args_json: &str) {
+    push_row(&mut *req, ROLE_ASSISTANT, "", id, name, args_json);
+}
+
+pub fn add_tool_result(req: &mut Request, tool_call_id: &str, text: &str) {
+    push_row(&mut *req, ROLE_TOOL, text, tool_call_id, "", "");
+}
+
+// Offer a tool to the model. `schema_json` is a JSON Schema
+// object as text, e.g. {"type":"object","properties":{...}}.
+pub fn add_tool(req: &mut Request, name: &str, description: &str, schema_json: &str) {
+    req.def_names.push(String::from(name));
+    req.def_descriptions.push(String::from(description));
+    req.def_schemas.push(String::from(schema_json));
+}
+
+pub struct Response {
+    text: String,
+    model: String,
+    finish_reason: String, // normalised: stop / tool_calls / length / ...
+    input_tokens: i64,
+    output_tokens: i64,
+    tool_ids: Vec<String>,
+    tool_names: Vec<String>,
+    tool_args: Vec<String>, // JSON object text per call
+}
+
+pub fn new_response() -> Response {
+    let ids: Vec<String> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    return Response {
+        text: String::from(""),
+        model: String::from(""),
+        finish_reason: String::from(""),
+        input_tokens: 0,
+        output_tokens: 0,
+        tool_ids: ids,
+        tool_names: names,
+        tool_args: args,
+    };
+}
+
+fn reset_response(resp: &mut Response) {
+    resp.text = String::from("");
+    resp.model = String::from("");
+    resp.finish_reason = String::from("");
+    resp.input_tokens = 0;
+    resp.output_tokens = 0;
+    let ids: Vec<String> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    resp.tool_ids = ids;
+    resp.tool_names = names;
+    resp.tool_args = args;
+}
+
+// Streaming events, columnar. Usage/finish are running totals on
+// the struct, updated as EVENT_USAGE / EVENT_DONE rows arrive.
+pub struct Events {
+    kinds: Vec<i32>,
+    texts: Vec<String>,
+    tool_indexes: Vec<i32>,
+    tool_ids: Vec<String>,
+    tool_names: Vec<String>,
+    tool_args: Vec<String>, // argument fragments, append in order
+    input_tokens: i64,
+    output_tokens: i64,
+    finish_reason: String,
+    model: String,
+}
+
+pub fn new_events() -> Events {
+    let kinds: Vec<i32> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let idx: Vec<i32> = Vec::new();
+    let ids: Vec<String> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let args: Vec<String> = Vec::new();
+    return Events {
+        kinds: kinds,
+        texts: texts,
+        tool_indexes: idx,
+        tool_ids: ids,
+        tool_names: names,
+        tool_args: args,
+        input_tokens: 0,
+        output_tokens: 0,
+        finish_reason: String::from(""),
+        model: String::from(""),
+    };
+}
+
+fn push_event(
+    ev: &mut Events,
+    kind: i32,
+    text: &str,
+    index: i32,
+    id: &str,
+    name: &str,
+    args: &str,
+) {
+    ev.kinds.push(kind);
+    ev.texts.push(String::from(text));
+    ev.tool_indexes.push(index);
+    ev.tool_ids.push(String::from(id));
+    ev.tool_names.push(String::from(name));
+    ev.tool_args.push(String::from(args));
+}
+
+// Fold a complete event stream into a Response (text joined,
+// tool-call fragments joined per index).
+pub fn events_to_response(ev: &Events, resp: &mut Response) {
+    reset_response(&mut *resp);
+    resp.model = ev.model.clone();
+    resp.finish_reason = ev.finish_reason.clone();
+    resp.input_tokens = ev.input_tokens;
+    resp.output_tokens = ev.output_tokens;
+    let mut i = 0;
+    while i < ev.kinds.len() {
+        if ev.kinds[i] == EVENT_TEXT {
+            resp.text.push_str(&ev.texts[i]);
+        } else if ev.kinds[i] == EVENT_TOOL_CALL {
+            let index = ev.tool_indexes[i];
+            while resp.tool_ids.len() <= index {
+                resp.tool_ids.push(String::from(""));
+                resp.tool_names.push(String::from(""));
+                resp.tool_args.push(String::from(""));
+            }
+            if ev.tool_ids[i].len() > 0 {
+                resp.tool_ids[index] = ev.tool_ids[i].clone();
+            }
+            if ev.tool_names[i].len() > 0 {
+                resp.tool_names[index] = ev.tool_names[i].clone();
+            }
+            let joined = format!("{}{}", resp.tool_args[index], ev.tool_args[i]);
+            resp.tool_args[index] = joined;
+        }
+        i += 1;
+    }
+}
+
+// ----------------------------------------------------------------
+// wire encoding
+// ----------------------------------------------------------------
+
+pub struct WireRequest {
+    method: String,
+    url: String,
+    header_names: Vec<String>,
+    header_values: Vec<String>, // includes the auth header (secret)
+    body: String,
+}
+
+pub fn new_wire_request() -> WireRequest {
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    return WireRequest {
+        method: String::from("POST"),
+        url: String::from(""),
+        header_names: names,
+        header_values: values,
+        body: String::from(""),
+    };
+}
+
+fn wire_header(wire: &mut WireRequest, name: &str, value: &str) {
+    wire.header_names.push(String::from(name));
+    wire.header_values.push(String::from(value));
+}
+
+// Redacted wire description for logs: auth header values and any
+// occurrence of the key are scrubbed.
+pub fn wire_debug(wire: &WireRequest, secret: &str) -> String {
+    let mut out = format!("{} {}\n", wire.method, wire.url);
+    let mut i = 0;
+    while i < wire.header_names.len() {
+        let name = &wire.header_names[i];
+        let lower = name.to_lowercase();
+        let mut value = wire.header_values[i].clone();
+        if lower == "authorization" || lower == "x-api-key" {
+            value = String::from("***");
+        }
+        out.push_str(&format!("{}: {}\n", name, value));
+        i += 1;
+    }
+    out.push_str(&format!("body: {} bytes", wire.body.len()));
+    return redact(&out, secret);
+}
+
+fn args_or_empty(args: &str) -> String {
+    if args.trim().len() == 0 {
+        return String::from("{}");
+    }
+    return String::from(args);
+}
+
+fn encode_openai(req: &Request) -> Result<String, String> {
+    let mut out = String::from("{");
+    out.push_str(&format!("\"model\":{}", esc(req.model.clone())));
+    out.push_str(",\"messages\":[");
+    let mut first = true;
+    if req.system.len() > 0 {
+        out.push_str(
+            &format!(
+                "{{\"role\":\"system\",\"content\":{}}}",
+                esc(req.system.clone()),
+            ),
+        );
+        first = false;
+    }
+    let mut i = 0;
+    while i < req.roles.len() {
+        if !first {
+            out.push_str(",");
+        }
+        first = false;
+        let role = req.roles[i];
+        if role == ROLE_USER {
+            out.push_str(
+                &format!(
+                    "{{\"role\":\"user\",\"content\":{}}}",
+                    json::escape(&req.texts[i]),
+                ),
+            );
+            i += 1;
+        } else if role == ROLE_TOOL {
+            out.push_str(
+                &format!(
+                    "{{\"role\":\"tool\",\"tool_call_id\":{},\"content\":{}}}",
+                    json::escape(&req.tool_call_ids[i]),
+                    json::escape(&req.texts[i]),
+                ),
+            );
+            i += 1;
+        } else if role == ROLE_ASSISTANT && req.tool_names[i].len() > 0 {
+            // group consecutive assistant tool-call rows
+            let text = req.texts[i].clone();
+            out.push_str("{\"role\":\"assistant\",\"content\":");
+            if text.len() > 0 {
+                out.push_str(&json::escape(&text));
+            } else {
+                out.push_str("null");
+            }
+            out.push_str(",\"tool_calls\":[");
+            let mut first_call = true;
+            while i < req.roles.len() && req.roles[i] == ROLE_ASSISTANT && req.tool_names[i].len() > 0 {
+                if !first_call {
+                    out.push_str(",");
+                }
+                first_call = false;
+                let args = args_or_empty(&req.tool_args[i]);
+                if !valid_json(&args) {
+                    return Err(
+                        format!(
+                            "tool call {} has invalid JSON arguments",
+                            req.tool_names[i],
+                        ),
+                    );
+                }
+                out.push_str(
+                    &format!(
+                        "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                        json::escape(&req.tool_call_ids[i]),
+                        json::escape(&req.tool_names[i]),
+                        json::escape(&args),
+                    ),
+                );
+                i += 1;
+            }
+            out.push_str("]}");
+        } else {
+            out.push_str(
+                &format!(
+                    "{{\"role\":\"assistant\",\"content\":{}}}",
+                    json::escape(&req.texts[i]),
+                ),
+            );
+            i += 1;
+        }
+    }
+    out.push_str("]");
+    if req.def_names.len() > 0 {
+        out.push_str(",\"tools\":[");
+        let mut t = 0;
+        while t < req.def_names.len() {
+            if t > 0 {
+                out.push_str(",");
+            }
+            if !valid_json(&req.def_schemas[t]) {
+                return Err(
+                    format!(
+                        "tool {} has an invalid JSON schema",
+                        req.def_names[t],
+                    ),
+                );
+            }
+            out.push_str(
+                &format!(
+                    "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                    json::escape(&req.def_names[t]),
+                    json::escape(&req.def_descriptions[t]),
+                    req.def_schemas[t],
+                ),
+            );
+            t += 1;
+        }
+        out.push_str("],\"tool_choice\":\"auto\"");
+    }
+    if req.max_tokens > 0 {
+        out.push_str(&format!(",\"max_tokens\":{}", req.max_tokens));
+    }
+    if req.temperature_milli >= 0 {
+        out.push_str(
+            &format!(
+                ",\"temperature\":{}",
+                milli_text(req.temperature_milli),
+            ),
+        );
+    }
+    if req.stream {
+        out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    }
+    out.push_str("}");
+    return Ok(out);
+}
+
+fn encode_anthropic(req: &Request) -> Result<String, String> {
+    let mut out = String::from("{");
+    out.push_str(&format!("\"model\":{}", esc(req.model.clone())));
+    let max_tokens = if req.max_tokens > 0 {
+        req.max_tokens
+    } else {
+        1024
+    };
+    out.push_str(&format!(",\"max_tokens\":{}", max_tokens));
+    if req.system.len() > 0 {
+        out.push_str(&format!(",\"system\":{}", esc(req.system.clone())));
+    }
+    out.push_str(",\"messages\":[");
+    let mut first = true;
+    let mut i = 0;
+    while i < req.roles.len() {
+        if !first {
+            out.push_str(",");
+        }
+        first = false;
+        let role = req.roles[i];
+        if role == ROLE_USER {
+            out.push_str(
+                &format!(
+                    "{{\"role\":\"user\",\"content\":{}}}",
+                    json::escape(&req.texts[i]),
+                ),
+            );
+            i += 1;
+        } else if role == ROLE_TOOL {
+            // group consecutive tool results into one user message
+            out.push_str("{\"role\":\"user\",\"content\":[");
+            let mut first_block = true;
+            while i < req.roles.len() && req.roles[i] == ROLE_TOOL {
+                if !first_block {
+                    out.push_str(",");
+                }
+                first_block = false;
+                out.push_str(
+                    &format!(
+                        "{{\"type\":\"tool_result\",\"tool_use_id\":{},\"content\":{}}}",
+                        json::escape(&req.tool_call_ids[i]),
+                        json::escape(&req.texts[i]),
+                    ),
+                );
+                i += 1;
+            }
+            out.push_str("]}");
+        } else if role == ROLE_ASSISTANT && req.tool_names[i].len() > 0 {
+            out.push_str("{\"role\":\"assistant\",\"content\":[");
+            let mut first_block = true;
+            if req.texts[i].len() > 0 {
+                out.push_str(
+                    &format!(
+                        "{{\"type\":\"text\",\"text\":{}}}",
+                        json::escape(&req.texts[i]),
+                    ),
+                );
+                first_block = false;
+            }
+            while i < req.roles.len() && req.roles[i] == ROLE_ASSISTANT && req.tool_names[i].len() > 0 {
+                if !first_block {
+                    out.push_str(",");
+                }
+                first_block = false;
+                let args = args_or_empty(&req.tool_args[i]);
+                if !valid_json(&args) {
+                    return Err(
+                        format!(
+                            "tool call {} has invalid JSON arguments",
+                            req.tool_names[i],
+                        ),
+                    );
+                }
+                out.push_str(
+                    &format!(
+                        "{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}",
+                        json::escape(&req.tool_call_ids[i]),
+                        json::escape(&req.tool_names[i]),
+                        args,
+                    ),
+                );
+                i += 1;
+            }
+            out.push_str("]}");
+        } else {
+            out.push_str(
+                &format!(
+                    "{{\"role\":\"assistant\",\"content\":{}}}",
+                    json::escape(&req.texts[i]),
+                ),
+            );
+            i += 1;
+        }
+    }
+    out.push_str("]");
+    if req.def_names.len() > 0 {
+        out.push_str(",\"tools\":[");
+        let mut t = 0;
+        while t < req.def_names.len() {
+            if t > 0 {
+                out.push_str(",");
+            }
+            if !valid_json(&req.def_schemas[t]) {
+                return Err(
+                    format!(
+                        "tool {} has an invalid JSON schema",
+                        req.def_names[t],
+                    ),
+                );
+            }
+            out.push_str(
+                &format!(
+                    "{{\"name\":{},\"description\":{},\"input_schema\":{}}}",
+                    json::escape(&req.def_names[t]),
+                    json::escape(&req.def_descriptions[t]),
+                    req.def_schemas[t],
+                ),
+            );
+            t += 1;
+        }
+        out.push_str("]");
+    }
+    if req.temperature_milli >= 0 {
+        out.push_str(
+            &format!(
+                ",\"temperature\":{}",
+                milli_text(req.temperature_milli),
+            ),
+        );
+    }
+    if req.stream {
+        out.push_str(",\"stream\":true");
+    }
+    out.push_str("}");
+    return Ok(out);
+}
+
+// Build the wire request for a client + request. This is the
+// plug-in point for an external transport (https-client): take
+// method/url/headers/body, POST them, then decode the reply.
+pub fn encode_request(
+    client: &Client,
+    req: &Request,
+    wire: &mut WireRequest,
+) -> Result<(), String> {
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    wire.method = String::from("POST");
+    wire.header_names = names;
+    wire.header_values = values;
+    if client.format == FORMAT_ANTHROPIC {
+        wire.url = format!("{}/messages", client.base_url);
+        wire.body = encode_anthropic(req)?;
+        let key = client.api_key.clone();
+        wire_header(&mut *wire, "x-api-key", &key);
+        let version = client.anthropic_version.clone();
+        wire_header(&mut *wire, "anthropic-version", &version);
+    } else {
+        wire.url = format!("{}/chat/completions", client.base_url);
+        wire.body = encode_openai(req)?;
+        let auth = format!("Bearer {}", client.api_key);
+        wire_header(&mut *wire, "Authorization", &auth);
+    }
+    wire_header(&mut *wire, "Content-Type", "application/json");
+    return Ok(());
+}
+
+// ----------------------------------------------------------------
+// wire decoding (non-streaming)
+// ----------------------------------------------------------------
+
+fn provider_error(status: i32, body: &str, secret: &str) -> String {
+    let mut doc = json::null();
+    let mut message = String::from("");
+    match json::parse(body, &mut doc) {
+        Ok(()) => {
+            let err = json::child(&doc, json::root(&doc), "error");
+            if err >= 0 {
+                message = jstr(&doc, err, "message");
+                if message.len() == 0 && json::is_string(&doc, err) {
+                    message = json::as_string(&doc, err);
+                }
+            }
+        }
+        Err(_) => {},
+    }
+    if message.len() == 0 {
+        message = sub(body, 0, 200);
+    }
+    return redact(&format!("gateway error {}: {}", status, message), secret);
+}
+
+fn decode_openai(body: &str, resp: &mut Response) -> Result<(), String> {
+    let mut doc = json::null();
+    json::parse(body, &mut doc)?;
+    let root = json::root(&doc);
+    resp.model = jstr(&doc, root, "model");
+    let usage = json::child(&doc, root, "usage");
+    if usage >= 0 {
+        resp.input_tokens = jint(&doc, usage, "prompt_tokens");
+        resp.output_tokens = jint(&doc, usage, "completion_tokens");
+    }
+    let choices = json::child(&doc, root, "choices");
+    if choices < 0 || json::len(&doc, choices) == 0 {
+        return Err(String::from("gateway response has no choices"));
+    }
+    let choice = json::child_at(&doc, choices, 0);
+    resp.finish_reason = jstr(&doc, choice, "finish_reason");
+    let message = json::child(&doc, choice, "message");
+    if message >= 0 {
+        resp.text = jstr(&doc, message, "content");
+        let calls = json::child(&doc, message, "tool_calls");
+        if calls >= 0 {
+            let n = json::len(&doc, calls);
+            let mut i = 0;
+            while i < n {
+                let call = json::child_at(&doc, calls, i);
+                let func = json::child(&doc, call, "function");
+                resp.tool_ids.push(jstr(&doc, call, "id"));
+                if func >= 0 {
+                    resp.tool_names.push(jstr(&doc, func, "name"));
+                    resp.tool_args.push(args_or_empty(&jstr(&doc, func, "arguments")));
+                } else {
+                    resp.tool_names.push(String::from(""));
+                    resp.tool_args.push(String::from("{}"));
+                }
+                i += 1;
+            }
+        }
+    }
+    return Ok(());
+}
+
+fn decode_anthropic(body: &str, resp: &mut Response) -> Result<(), String> {
+    let mut doc = json::null();
+    json::parse(body, &mut doc)?;
+    let root = json::root(&doc);
+    resp.model = jstr(&doc, root, "model");
+    let stop = jstr(&doc, root, "stop_reason");
+    if stop == "end_turn" || stop == "stop_sequence" {
+        resp.finish_reason = String::from("stop");
+    } else if stop == "tool_use" {
+        resp.finish_reason = String::from("tool_calls");
+    } else if stop == "max_tokens" {
+        resp.finish_reason = String::from("length");
+    } else {
+        resp.finish_reason = stop;
+    }
+    let usage = json::child(&doc, root, "usage");
+    if usage >= 0 {
+        resp.input_tokens = jint(&doc, usage, "input_tokens");
+        resp.output_tokens = jint(&doc, usage, "output_tokens");
+    }
+    let content = json::child(&doc, root, "content");
+    if content < 0 {
+        return Err(String::from("gateway response has no content"));
+    }
+    let n = json::len(&doc, content);
+    let mut i = 0;
+    while i < n {
+        let block = json::child_at(&doc, content, i);
+        let kind = jstr(&doc, block, "type");
+        if kind == "text" {
+            resp.text.push_str(&jstr(&doc, block, "text"));
+        } else if kind == "tool_use" {
+            resp.tool_ids.push(jstr(&doc, block, "id"));
+            resp.tool_names.push(jstr(&doc, block, "name"));
+            let input = json::child(&doc, block, "input");
+            if input >= 0 {
+                resp.tool_args.push(json_subtree(&doc, input));
+            } else {
+                resp.tool_args.push(String::from("{}"));
+            }
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// Decode a non-streaming reply. `secret` is scrubbed from any
+// error text (a provider echoing the key back cannot leak it
+// into FerBot's logs through this path).
+pub fn decode_response(
+    format: i32,
+    status: i32,
+    body: &str,
+    secret: &str,
+    resp: &mut Response,
+) -> Result<(), String> {
+    reset_response(&mut *resp);
+    if status < 200 || status >= 300 {
+        return Err(provider_error(status, body, secret));
+    }
+    if format == FORMAT_ANTHROPIC {
+        match decode_anthropic(body, &mut *resp) {
+            Ok(()) => return Ok(()),
+            Err(e) => return Err(redact(&e, secret)),
+        }
+    }
+    match decode_openai(body, &mut *resp) {
+        Ok(()) => return Ok(()),
+        Err(e) => return Err(redact(&e, secret)),
+    }
+}
+
+// ----------------------------------------------------------------
+// streaming (SSE)
+// ----------------------------------------------------------------
+
+// Incremental server-sent-events parser: feed arbitrary chunks
+// (lines may be split across chunks), events accumulate in
+// `Events`. One parser per stream.
+pub struct SseParser {
+    format: i32,
+    buffer: String, // partial line not yet terminated by \n
+    secret: String, // scrubbed from error events
+    next_tool_index: i32, // Anthropic content-block index -> tool slot
+    block_tool_slot: Vec<i32>, // per content-block index, -1 = not a tool
+}
+
+pub fn new_sse_parser(format: i32, secret: &str) -> SseParser {
+    let slots: Vec<i32> = Vec::new();
+    return SseParser {
+        format: format,
+        buffer: String::from(""),
+        secret: String::from(secret),
+        next_tool_index: 0,
+        block_tool_slot: slots,
+    };
+}
+
+fn sse_openai_data(data: &str, ev: &mut Events) {
+    if data == "[DONE]" {
+        push_event(&mut *ev, EVENT_DONE, "", -1, "", "", "");
+        return;
+    }
+    let mut doc = json::null();
+    match json::parse(data, &mut doc) {
+        Ok(()) => {} Err(_) => return,
+    }
+    let root = json::root(&doc);
+    let model = jstr(&doc, root, "model");
+    if model.len() > 0 {
+        ev.model = model;
+    }
+    let err = json::child(&doc, root, "error");
+    if err >= 0 {
+        push_event(&mut *ev, EVENT_ERROR, &jstr(&doc, err, "message"), -1, "", "", "");
+        return;
+    }
+    let usage = json::child(&doc, root, "usage");
+    if usage >= 0 && json::is_object(&doc, usage) {
+        ev.input_tokens = jint(&doc, usage, "prompt_tokens");
+        ev.output_tokens = jint(&doc, usage, "completion_tokens");
+        push_event(&mut *ev, EVENT_USAGE, "", -1, "", "", "");
+    }
+    let choices = json::child(&doc, root, "choices");
+    if choices < 0 || json::len(&doc, choices) == 0 {
+        return;
+    }
+    let choice = json::child_at(&doc, choices, 0);
+    let delta = json::child(&doc, choice, "delta");
+    if delta >= 0 {
+        let text = jstr(&doc, delta, "content");
+        if text.len() > 0 {
+            push_event(&mut *ev, EVENT_TEXT, &text, -1, "", "", "");
+        }
+        let calls = json::child(&doc, delta, "tool_calls");
+        if calls >= 0 {
+            let n = json::len(&doc, calls);
+            let mut i = 0;
+            while i < n {
+                let call = json::child_at(&doc, calls, i);
+                let index = jint(&doc, call, "index") as i32;
+                let func = json::child(&doc, call, "function");
+                let mut name = String::from("");
+                let mut args = String::from("");
+                if func >= 0 {
+                    name = jstr(&doc, func, "name");
+                    args = jstr(&doc, func, "arguments");
+                }
+                push_event(
+                    &mut *ev,
+                    EVENT_TOOL_CALL,
+                    "",
+                    index,
+                    &jstr(&doc, call, "id"),
+                    &name,
+                    &args,
+                );
+                i += 1;
+            }
+        }
+    }
+    let finish = jstr(&doc, choice, "finish_reason");
+    if finish.len() > 0 {
+        ev.finish_reason = finish;
+    }
+}
+
+fn sse_anthropic_data(parser: &mut SseParser, data: &str, ev: &mut Events) {
+    let mut doc = json::null();
+    match json::parse(data, &mut doc) {
+        Ok(()) => {} Err(_) => return,
+    }
+    let root = json::root(&doc);
+    let kind = jstr(&doc, root, "type");
+    if kind == "message_start" {
+        let msg_idx: i32 = json::child(&doc, root, "message");
+        if msg_idx >= 0 {
+            ev.model = jstr(&doc, msg_idx, "model");
+            let usage = json::child(&doc, msg_idx, "usage");
+            if usage >= 0 {
+                ev.input_tokens = jint(&doc, usage, "input_tokens");
+                ev.output_tokens = jint(&doc, usage, "output_tokens");
+                push_event(&mut *ev, EVENT_USAGE, "", -1, "", "", "");
+            }
+        }
+    } else if kind == "content_block_start" {
+        let index = jint(&doc, root, "index") as i32;
+        while parser.block_tool_slot.len() <= index {
+            parser.block_tool_slot.push(-1);
+        }
+        let block = json::child(&doc, root, "content_block");
+        if block >= 0 && jstr(&doc, block, "type") == "tool_use" {
+            let slot = parser.next_tool_index;
+            parser.next_tool_index += 1;
+            parser.block_tool_slot[index] = slot;
+            push_event(
+                &mut *ev,
+                EVENT_TOOL_CALL,
+                "",
+                slot,
+                &jstr(&doc, block, "id"),
+                &jstr(&doc, block, "name"),
+                "",
+            );
+        }
+    } else if kind == "content_block_delta" {
+        let index = jint(&doc, root, "index") as i32;
+        let delta = json::child(&doc, root, "delta");
+        if delta >= 0 {
+            let dtype = jstr(&doc, delta, "type");
+            if dtype == "text_delta" {
+                let text = jstr(&doc, delta, "text");
+                if text.len() > 0 {
+                    push_event(&mut *ev, EVENT_TEXT, &text, -1, "", "", "");
+                }
+            } else if dtype == "input_json_delta" {
+                let mut slot = -1;
+                if index >= 0 && index < parser.block_tool_slot.len() {
+                    slot = parser.block_tool_slot[index];
+                }
+                if slot >= 0 {
+                    push_event(
+                        &mut *ev,
+                        EVENT_TOOL_CALL,
+                        "",
+                        slot,
+                        "",
+                        "",
+                        &jstr(&doc, delta, "partial_json"),
+                    );
+                }
+            }
+        }
+    } else if kind == "message_delta" {
+        let delta = json::child(&doc, root, "delta");
+        if delta >= 0 {
+            let stop = jstr(&doc, delta, "stop_reason");
+            if stop == "end_turn" || stop == "stop_sequence" {
+                ev.finish_reason = String::from("stop");
+            } else if stop == "tool_use" {
+                ev.finish_reason = String::from("tool_calls");
+            } else if stop == "max_tokens" {
+                ev.finish_reason = String::from("length");
+            } else if stop.len() > 0 {
+                ev.finish_reason = stop;
+            }
+        }
+        let usage = json::child(&doc, root, "usage");
+        if usage >= 0 {
+            ev.output_tokens = jint(&doc, usage, "output_tokens");
+            push_event(&mut *ev, EVENT_USAGE, "", -1, "", "", "");
+        }
+    } else if kind == "message_stop" {
+        push_event(&mut *ev, EVENT_DONE, "", -1, "", "", "");
+    } else if kind == "error" {
+        let err = json::child(&doc, root, "error");
+        let mut message = String::from("stream error");
+        if err >= 0 {
+            message = jstr(&doc, err, "message");
+        }
+        let secret = parser.secret.clone();
+        let clean = redact(&message, &secret);
+        push_event(&mut *ev, EVENT_ERROR, &clean, -1, "", "", "");
+    }
+    // ping / content_block_stop: no event
+}
+
+fn sse_line(parser: &mut SseParser, line: &str, ev: &mut Events) {
+    let trimmed = line.trim();
+    if trimmed.len() == 0 {
+        return;
+    }
+    if trimmed.starts_with("data:") {
+        let data = sub(&trimmed, 5, trimmed.len()).trim();
+        if parser.format == FORMAT_ANTHROPIC {
+            sse_anthropic_data(&mut *parser, &data, &mut *ev);
+        } else {
+            // OpenAI error events must not leak the key either.
+            let before = ev.kinds.len();
+            sse_openai_data(&data, &mut *ev);
+            let secret = parser.secret.clone();
+            let mut i = before;
+            while i < ev.kinds.len() {
+                if ev.kinds[i] == EVENT_ERROR {
+                    let raw = ev.texts[i].clone();
+                    ev.texts[i] = redact(&raw, &secret);
+                }
+                i += 1;
+            }
+        }
+    }
+    // event: / id: / retry: / comment lines carry no payload here;
+    // Anthropic's data JSON already names its type.
+}
+
+// Feed one chunk of an SSE stream. Partial final lines are held
+// until the next chunk (or `sse_finish`).
+pub fn sse_feed(parser: &mut SseParser, chunk: &str, ev: &mut Events) {
+    parser.buffer.push_str(chunk);
+    let buffer = parser.buffer.clone();
+    let mut start = 0;
+    let mut i = 0;
+    while i < buffer.len() {
+        if buffer[i] == '\n' {
+            let line = sub(&buffer, start, i);
+            sse_line(&mut *parser, &line, &mut *ev);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parser.buffer = sub(&buffer, start, buffer.len());
+}
+
+// Flush a trailing line with no newline at end of stream.
+pub fn sse_finish(parser: &mut SseParser, ev: &mut Events) {
+    if parser.buffer.trim().len() > 0 {
+        let line = parser.buffer.clone();
+        sse_line(&mut *parser, &line, &mut *ev);
+    }
+    parser.buffer = String::from("");
+}
+
+// Parse a complete SSE body in one call.
+pub fn decode_stream(format: i32, body: &str, secret: &str, ev: &mut Events) {
+    let mut parser = new_sse_parser(format, secret);
+    sse_feed(&mut parser, body, &mut *ev);
+    sse_finish(&mut parser, &mut *ev);
+}
+
+// ----------------------------------------------------------------
+// transport
+// ----------------------------------------------------------------
+
+pub struct WireResponse {
+    status: i32,
+    body: String,
+}
+
+pub fn new_wire_response() -> WireResponse {
+    return WireResponse {
+        status: 0,
+        body: String::from(""),
+    };
+}
+
+// Kind-tagged transport (see header note on traits). A mock
+// replies with a canned status/body (or a transport error) and
+// captures the last request for assertions. The HTTP transport
+// does a real plain-HTTP POST; HTTPS is https-client's job,
+// plugged in through encode/decode, not through this struct.
+pub struct Transport {
+    kind: i32,
+    mock_status: i32,
+    mock_body: String,
+    mock_error: String, // non-empty: send() fails with this
+    calls: i32,
+    last_method: String,
+    last_url: String,
+    last_header_names: Vec<String>,
+    last_header_values: Vec<String>,
+    last_body: String,
+}
+
+pub fn mock_transport(status: i32, body: &str) -> Transport {
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    return Transport {
+        kind: TRANSPORT_MOCK,
+        mock_status: status,
+        mock_body: String::from(body),
+        mock_error: String::from(""),
+        calls: 0,
+        last_method: String::from(""),
+        last_url: String::from(""),
+        last_header_names: names,
+        last_header_values: values,
+        last_body: String::from(""),
+    };
+}
+
+pub fn mock_error_transport(error: &str) -> Transport {
+    let mut t = mock_transport(0, "");
+    t.mock_error = String::from(error);
+    return t;
+}
+
+pub fn http_transport() -> Transport {
+    let mut t = mock_transport(0, "");
+    t.kind = TRANSPORT_HTTP;
+    return t;
+}
+
+// Captured-request header lookup (mock assertions; "" if absent).
+pub fn transport_last_header(t: &Transport, name: &str) -> String {
+    let mut i = 0;
+    while i < t.last_header_names.len() {
+        if t.last_header_names[i].to_lowercase() == name.to_lowercase() {
+            return t.last_header_values[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn capture(t: &mut Transport, wire: &WireRequest) {
+    t.calls += 1;
+    t.last_method = wire.method.clone();
+    t.last_url = wire.url.clone();
+    t.last_body = wire.body.clone();
+    let names: Vec<String> = Vec::new();
+    let values: Vec<String> = Vec::new();
+    t.last_header_names = names;
+    t.last_header_values = values;
+    let mut i = 0;
+    while i < wire.header_names.len() {
+        t.last_header_names.push(wire.header_names[i].clone());
+        t.last_header_values.push(wire.header_values[i].clone());
+        i += 1;
+    }
+}
+
+fn decode_chunked(raw: &str) -> Result<String, String> {
+    let mut out = String::from("");
+    let mut pos = 0;
+    loop {
+        // chunk-size line
+        let mut eol = pos;
+        while eol + 1 < raw.len() && !(raw[eol] == '\r' && raw[eol + 1] == '\n') {
+            eol += 1;
+        }
+        if eol + 1 >= raw.len() {
+            return Err(String::from("malformed chunked response"));
+        }
+        let size_text = sub(raw, pos, eol);
+        let size = parse_hex(&size_text);
+        if size < 0 {
+            return Err(String::from("malformed chunked response"));
+        }
+        pos = eol + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            return Err(String::from("truncated chunked response"));
+        }
+        out.push_str(&sub(raw, pos, pos + size));
+        pos += size + 2; // chunk + CRLF
+    }
+    return Ok(out);
+}
+
+fn http_send(wire: &WireRequest, out: &mut WireResponse) -> Result<(), String> {
+    if wire.url.starts_with("https://") {
+        return Err(
+            String::from(
+                "https gateway needs the https-client library (encode_request + decode_response); http_transport is plain HTTP for local gateways",
+            ),
+        );
+    }
+    if !wire.url.starts_with("http://") {
+        return Err(format!("unsupported gateway URL: {}", wire.url));
+    }
+    let url = wire.url.clone();
+    let rest = sub(&url, 7, url.len());
+    let slash = rest.find("/");
+    let authority = if slash < 0 {
+        rest.clone()
+    } else {
+        sub(&rest, 0, slash)
+    };
+    let path = if slash < 0 {
+        String::from("/")
+    } else {
+        sub(&rest, slash, rest.len())
+    };
+    let host_port = if authority.contains(":") {
+        authority.clone()
+    } else {
+        format!("{}:80", authority)
+    };
+    let mut stream = match std::net::TcpStream::connect(&host_port) {
+        Ok(s) => s,
+        Err(e) => return Err(format!("cannot connect to {}: {}", host_port, e)),
+    };
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", wire.method, path, authority);
+    let mut i = 0;
+    while i < wire.header_names.len() {
+        head.push_str(
+            &format!(
+                "{}: {}\r\n",
+                wire.header_names[i],
+                wire.header_values[i],
+            ),
+        );
+        i += 1;
+    }
+    head.push_str(
+        &format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.body.len(),
+        ),
+    );
+    stream.write_all_str(&head)?;
+    let body_text = wire.body.clone();
+    stream.write_all_str(&body_text)?;
+    let mut raw = String::from("");
+    loop {
+        let chunk = stream.read_up_to(65536)?;
+        if chunk.len() == 0 {
+            break;
+        }
+        match String::from_utf8(chunk) {
+            Ok(text) => {
+                raw = format!("{}{}", raw, text);
+            }
+            Err(_) => return Err(String::from("gateway response is not UTF-8")),
+        }
+    }
+    let sep = raw.find("\r\n\r\n");
+    if sep < 0 {
+        return Err(String::from("malformed HTTP response"));
+    }
+    let head_text = sub(&raw, 0, sep);
+    let body_raw = sub(&raw, sep + 4, raw.len());
+    let lines = head_text.split("\r\n");
+    if lines.len() == 0 {
+        return Err(String::from("malformed HTTP response"));
+    }
+    let status_parts = lines[0].split(" ");
+    out.status = if status_parts.len() >= 2 {
+        parse_i64(&status_parts[1]) as i32
+    } else {
+        0
+    };
+    let mut chunked = false;
+    let mut content_length: i64 = -1;
+    let mut j = 1;
+    while j < lines.len() {
+        let lower = lines[j].to_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        }
+        if lower.starts_with("content-length:") {
+            let line_j = lines[j].clone();
+            content_length = parse_i64(&sub(&line_j, 15, line_j.len()));
+        }
+        j += 1;
+    }
+    if chunked {
+        out.body = decode_chunked(&body_raw)?;
+    } else if content_length >= 0 && content_length < body_raw.len() as i64 {
+        out.body = sub(&body_raw, 0, content_length as i32);
+    } else {
+        out.body = body_raw;
+    }
+    return Ok(());
+}
+
+pub fn transport_send(
+    t: &mut Transport,
+    wire: &WireRequest,
+    out: &mut WireResponse,
+) -> Result<(), String> {
+    capture(&mut *t, wire);
+    if t.kind == TRANSPORT_MOCK {
+        if t.mock_error.len() > 0 {
+            return Err(t.mock_error.clone());
+        }
+        out.status = t.mock_status;
+        out.body = t.mock_body.clone();
+        return Ok(());
+    }
+    return http_send(wire, out);
+}
+
+// ----------------------------------------------------------------
+// pricing, usage accounting, routing + cost caps
+// ----------------------------------------------------------------
+
+// Per-model prices in micro-USD per million tokens
+// ($3.00 / 1M input tokens = 3_000_000). Fully configurable:
+// start from `new_price_table()` and `set_price` what your
+// gateway actually charges, or `default_price_table()` and
+// override. Unknown models cost 0 and are reported as unknown
+// by `price_known` — never silently billed at a guessed rate.
+pub struct PriceTable {
+    models: Vec<String>,
+    input_micro_per_million: Vec<i64>,
+    output_micro_per_million: Vec<i64>,
+}
+
+pub fn new_price_table() -> PriceTable {
+    let models: Vec<String> = Vec::new();
+    let input: Vec<i64> = Vec::new();
+    let output: Vec<i64> = Vec::new();
+    return PriceTable {
+        models: models,
+        input_micro_per_million: input,
+        output_micro_per_million: output,
+    };
+}
+
+pub fn set_price(table: &mut PriceTable, model: &str, input_micro: i64, output_micro: i64) {
+    let mut i = 0;
+    while i < table.models.len() {
+        if table.models[i] == model {
+            table.input_micro_per_million[i] = input_micro;
+            table.output_micro_per_million[i] = output_micro;
+            return;
+        }
+        i += 1;
+    }
+    table.models.push(String::from(model));
+    table.input_micro_per_million.push(input_micro);
+    table.output_micro_per_million.push(output_micro);
+}
+
+// Illustrative starting points only — provider prices change;
+// verify against your gateway and override with set_price.
+pub fn default_price_table() -> PriceTable {
+    let mut table = new_price_table();
+    set_price(&mut table, "gpt-4o-mini", 150000, 600000);
+    set_price(&mut table, "gpt-4o", 2500000, 10000000);
+    set_price(&mut table, "claude-sonnet-4-5", 3000000, 15000000);
+    set_price(&mut table, "claude-haiku-4-5", 1000000, 5000000);
+    return table;
+}
+
+pub fn price_known(table: &PriceTable, model: &str) -> bool {
+    let mut i = 0;
+    while i < table.models.len() {
+        if table.models[i] == model {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Cost in micro-USD, rounded to the nearest micro.
+pub fn cost_micro(
+    table: &PriceTable,
+    model: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> i64 {
+    let mut i = 0;
+    while i < table.models.len() {
+        if table.models[i] == model {
+            let input_cost = (input_tokens * table.input_micro_per_million[i] + 500000) / 1000000;
+            let output_cost = (output_tokens * table.output_micro_per_million[i] + 500000) / 1000000;
+            return input_cost + output_cost;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub struct Usage {
+    input_tokens: i64,
+    output_tokens: i64,
+    requests: i32,
+    cost_micro: i64,
+}
+
+pub fn new_usage() -> Usage {
+    return Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        requests: 0,
+        cost_micro: 0,
+    };
+}
+
+// Accumulate one response; returns this call's cost in micro-USD.
+pub fn usage_add(
+    usage: &mut Usage,
+    table: &PriceTable,
+    model: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> i64 {
+    let cost = cost_micro(table, model, input_tokens, output_tokens);
+    usage.input_tokens += input_tokens;
+    usage.output_tokens += output_tokens;
+    usage.requests += 1;
+    usage.cost_micro += cost;
+    return cost;
+}
+
+// Per-context routing: context name -> (format, model, cost cap).
+// Cap 0 means uncapped. `spent_micro` accumulates per context.
+pub struct Router {
+    contexts: Vec<String>,
+    formats: Vec<i32>,
+    models: Vec<String>,
+    caps_micro: Vec<i64>,
+    spent_micro: Vec<i64>,
+}
+
+pub fn new_router() -> Router {
+    let contexts: Vec<String> = Vec::new();
+    let formats: Vec<i32> = Vec::new();
+    let models: Vec<String> = Vec::new();
+    let caps: Vec<i64> = Vec::new();
+    let spent: Vec<i64> = Vec::new();
+    return Router {
+        contexts: contexts,
+        formats: formats,
+        models: models,
+        caps_micro: caps,
+        spent_micro: spent,
+    };
+}
+
+fn route_index(router: &Router, context: &str) -> i32 {
+    let mut i = 0;
+    while i < router.contexts.len() {
+        if router.contexts[i] == context {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn route_add(
+    router: &mut Router,
+    context: &str,
+    format: i32,
+    model: &str,
+    cap_micro: i64,
+) {
+    let existing = route_index(&*router, context);
+    if existing >= 0 {
+        router.formats[existing] = format;
+        router.models[existing] = String::from(model);
+        router.caps_micro[existing] = cap_micro;
+        return;
+    }
+    router.contexts.push(String::from(context));
+    router.formats.push(format);
+    router.models.push(String::from(model));
+    router.caps_micro.push(cap_micro);
+    router.spent_micro.push(0);
+}
+
+pub fn route_model(router: &Router, context: &str) -> String {
+    let i = route_index(router, context);
+    if i < 0 {
+        return String::from("");
+    }
+    return router.models[i].clone();
+}
+
+pub fn route_format(router: &Router, context: &str) -> i32 {
+    let i = route_index(router, context);
+    if i < 0 {
+        return -1;
+    }
+    return router.formats[i];
+}
+
+pub fn route_spent(router: &Router, context: &str) -> i64 {
+    let i = route_index(router, context);
+    if i < 0 {
+        return 0;
+    }
+    return router.spent_micro[i];
+}
+
+// Would spending `estimate_micro` more stay within the cap?
+// Unknown context is an error, never a silent default route.
+pub fn check_cap(router: &Router, context: &str, estimate_micro: i64) -> Result<(), String> {
+    let i = route_index(router, context);
+    if i < 0 {
+        return Err(format!("no route for context {}", context));
+    }
+    let cap = router.caps_micro[i];
+    // estimate 0 means "may I make another call at all": that
+    // needs headroom left, so spent == cap already blocks.
+    if cap > 0 && (router.spent_micro[i] + estimate_micro > cap || (estimate_micro == 0 && router.spent_micro[i] >= cap)) {
+        return Err(
+            format!(
+                "cost cap exceeded for context {}: spent {} of {}",
+                context,
+                format_micro(router.spent_micro[i]),
+                format_micro(cap),
+            ),
+        );
+    }
+    return Ok(());
+}
+
+pub fn record_spend(router: &mut Router, context: &str, cost_micro_value: i64) {
+    let i = route_index(&*router, context);
+    if i >= 0 {
+        router.spent_micro[i] += cost_micro_value;
+    }
+}
+
+// ----------------------------------------------------------------
+// chat entry points
+// ----------------------------------------------------------------
+
+// One log line for a completed call. Contains no key and no
+// message content — safe to hand to the ecosystem `log` package.
+pub fn call_log_line(
+    client: &Client,
+    model: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost: i64,
+) -> String {
+    let key = client.api_key.clone();
+    let line = format!(
+        "gateway call format={} model={} input_tokens={} output_tokens={} cost={}",
+        format_name(client.format),
+        model,
+        input_tokens,
+        output_tokens,
+        format_micro(cost),
+    );
+    return redact(&line, &key);
+}
+
+fn send_encoded(
+    client: &Client,
+    transport: &mut Transport,
+    req: &Request,
+    wire_resp: &mut WireResponse,
+) -> Result<(), String> {
+    let mut wire = new_wire_request();
+    encode_request(client, req, &mut wire)?;
+    match transport_send(&mut *transport, &wire, &mut *wire_resp) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            let key = client.api_key.clone();
+            return Err(redact(&e, &key));
+        },
+    }
+}
+
+// Non-streaming chat (req.stream is ignored; use chat_stream
+// for events). Usage/cost accumulate into `usage`.
+pub fn chat(
+    client: &Client,
+    transport: &mut Transport,
+    req: &Request,
+    prices: &PriceTable,
+    usage: &mut Usage,
+    resp: &mut Response,
+) -> Result<(), String> {
+    let mut wire_resp = new_wire_response();
+    send_encoded(client, &mut *transport, req, &mut wire_resp)?;
+    let body = wire_resp.body.clone();
+    let key = client.api_key.clone();
+    decode_response(client.format, wire_resp.status, &body, &key, &mut *resp)?;
+    let model = if resp.model.len() > 0 {
+        resp.model.clone()
+    } else {
+        req.model.clone()
+    };
+    usage_add(&mut *usage, prices, &model, resp.input_tokens, resp.output_tokens);
+    return Ok(());
+}
+
+// Streaming chat: req.stream should be true. Events accumulate
+// into `ev`; usage/cost accumulate into `usage`. A provider
+// error event (or HTTP error status) is an Err, redacted.
+pub fn chat_stream(
+    client: &Client,
+    transport: &mut Transport,
+    req: &Request,
+    prices: &PriceTable,
+    usage: &mut Usage,
+    ev: &mut Events,
+) -> Result<(), String> {
+    let mut wire_resp = new_wire_response();
+    send_encoded(client, &mut *transport, req, &mut wire_resp)?;
+    let body = wire_resp.body.clone();
+    let key = client.api_key.clone();
+    if wire_resp.status < 200 || wire_resp.status >= 300 {
+        return Err(provider_error(wire_resp.status, &body, &key));
+    }
+    decode_stream(client.format, &body, &key, &mut *ev);
+    let mut i = 0;
+    while i < ev.kinds.len() {
+        if ev.kinds[i] == EVENT_ERROR {
+            let message = format!("gateway stream error: {}", ev.texts[i]);
+            return Err(redact(&message, &key));
+        }
+        i += 1;
+    }
+    let model = if ev.model.len() > 0 {
+        ev.model.clone()
+    } else {
+        req.model.clone()
+    };
+    usage_add(&mut *usage, prices, &model, ev.input_tokens, ev.output_tokens);
+    return Ok(());
+}
+
+// Routed chat: the router picks model/format for `context`,
+// the cap is checked before anything is sent (a capped context
+// makes zero transport calls), and the actual cost is recorded
+// against the context afterwards. `client` must already match
+// the routed format (it carries that gateway's key/base URL);
+// a mismatch is an error, not a silent reroute.
+pub fn chat_routed(
+    client: &Client,
+    router: &mut Router,
+    context: &str,
+    transport: &mut Transport,
+    req: &mut Request,
+    prices: &PriceTable,
+    usage: &mut Usage,
+    resp: &mut Response,
+) -> Result<(), String> {
+    let format = route_format(&*router, context);
+    if format < 0 {
+        return Err(format!("no route for context {}", context));
+    }
+    if format != client.format {
+        return Err(
+            format!(
+                "context {} routes to {} but client is {}",
+                context,
+                format_name(format),
+                format_name(client.format),
+            ),
+        );
+    }
+    check_cap(&*router, context, 0)?;
+    let before = usage.cost_micro;
+    req.model = route_model(&*router, context);
+    chat(client, &mut *transport, &*req, prices, &mut *usage, &mut *resp)?;
+    record_spend(&mut *router, context, usage.cost_micro - before);
+    return Ok(());
+}
+
+// ----------------------------------------------------------------
+// accessors (struct fields are package-private in Ferra, so
+// these are the external read API; setters cover the request
+// knobs a caller legitimately tunes)
+// ----------------------------------------------------------------
+
+pub fn set_max_tokens(req: &mut Request, max_tokens: i32) {
+    req.max_tokens = max_tokens;
+}
+
+pub fn set_temperature_milli(req: &mut Request, milli: i32) {
+    req.temperature_milli = milli;
+}
+
+pub fn set_stream(req: &mut Request, stream: bool) {
+    req.stream = stream;
+}
+
+pub fn request_model(req: &Request) -> String {
+    return req.model.clone();
+}
+
+pub fn client_format(client: &Client) -> i32 {
+    return client.format;
+}
+
+pub fn client_base_url(client: &Client) -> String {
+    return client.base_url.clone();
+}
+
+pub fn response_text(resp: &Response) -> String {
+    return resp.text.clone();
+}
+
+pub fn response_model(resp: &Response) -> String {
+    return resp.model.clone();
+}
+
+pub fn response_finish_reason(resp: &Response) -> String {
+    return resp.finish_reason.clone();
+}
+
+pub fn response_input_tokens(resp: &Response) -> i64 {
+    return resp.input_tokens;
+}
+
+pub fn response_output_tokens(resp: &Response) -> i64 {
+    return resp.output_tokens;
+}
+
+pub fn response_tool_count(resp: &Response) -> i32 {
+    return resp.tool_ids.len();
+}
+
+pub fn response_tool_id(resp: &Response, i: i32) -> String {
+    if i < 0 || i >= resp.tool_ids.len() {
+        return String::from("");
+    }
+    return resp.tool_ids[i].clone();
+}
+
+pub fn response_tool_name(resp: &Response, i: i32) -> String {
+    if i < 0 || i >= resp.tool_names.len() {
+        return String::from("");
+    }
+    return resp.tool_names[i].clone();
+}
+
+pub fn response_tool_args(resp: &Response, i: i32) -> String {
+    if i < 0 || i >= resp.tool_args.len() {
+        return String::from("");
+    }
+    return resp.tool_args[i].clone();
+}
+
+pub fn events_count(ev: &Events) -> i32 {
+    return ev.kinds.len();
+}
+
+pub fn event_kind(ev: &Events, i: i32) -> i32 {
+    if i < 0 || i >= ev.kinds.len() {
+        return -1;
+    }
+    return ev.kinds[i];
+}
+
+pub fn event_text(ev: &Events, i: i32) -> String {
+    if i < 0 || i >= ev.texts.len() {
+        return String::from("");
+    }
+    return ev.texts[i].clone();
+}
+
+pub fn event_tool_index(ev: &Events, i: i32) -> i32 {
+    if i < 0 || i >= ev.tool_indexes.len() {
+        return -1;
+    }
+    return ev.tool_indexes[i];
+}
+
+pub fn event_tool_id(ev: &Events, i: i32) -> String {
+    if i < 0 || i >= ev.tool_ids.len() {
+        return String::from("");
+    }
+    return ev.tool_ids[i].clone();
+}
+
+pub fn event_tool_name(ev: &Events, i: i32) -> String {
+    if i < 0 || i >= ev.tool_names.len() {
+        return String::from("");
+    }
+    return ev.tool_names[i].clone();
+}
+
+pub fn event_tool_args(ev: &Events, i: i32) -> String {
+    if i < 0 || i >= ev.tool_args.len() {
+        return String::from("");
+    }
+    return ev.tool_args[i].clone();
+}
+
+pub fn events_input_tokens(ev: &Events) -> i64 {
+    return ev.input_tokens;
+}
+
+pub fn events_output_tokens(ev: &Events) -> i64 {
+    return ev.output_tokens;
+}
+
+pub fn events_finish_reason(ev: &Events) -> String {
+    return ev.finish_reason.clone();
+}
+
+pub fn events_model(ev: &Events) -> String {
+    return ev.model.clone();
+}
+
+pub fn wire_method(wire: &WireRequest) -> String {
+    return wire.method.clone();
+}
+
+pub fn wire_url(wire: &WireRequest) -> String {
+    return wire.url.clone();
+}
+
+pub fn wire_body(wire: &WireRequest) -> String {
+    return wire.body.clone();
+}
+
+pub fn wire_header_count(wire: &WireRequest) -> i32 {
+    return wire.header_names.len();
+}
+
+pub fn wire_header_name(wire: &WireRequest, i: i32) -> String {
+    if i < 0 || i >= wire.header_names.len() {
+        return String::from("");
+    }
+    return wire.header_names[i].clone();
+}
+
+pub fn wire_header_value(wire: &WireRequest, i: i32) -> String {
+    if i < 0 || i >= wire.header_values.len() {
+        return String::from("");
+    }
+    return wire.header_values[i].clone();
+}
+
+pub fn wire_response_status(resp: &WireResponse) -> i32 {
+    return resp.status;
+}
+
+pub fn wire_response_body(resp: &WireResponse) -> String {
+    return resp.body.clone();
+}
+
+pub fn transport_calls(t: &Transport) -> i32 {
+    return t.calls;
+}
+
+pub fn transport_last_url(t: &Transport) -> String {
+    return t.last_url.clone();
+}
+
+pub fn transport_last_body(t: &Transport) -> String {
+    return t.last_body.clone();
+}
+
+pub fn usage_input_tokens(usage: &Usage) -> i64 {
+    return usage.input_tokens;
+}
+
+pub fn usage_output_tokens(usage: &Usage) -> i64 {
+    return usage.output_tokens;
+}
+
+pub fn usage_requests(usage: &Usage) -> i32 {
+    return usage.requests;
+}
+
+pub fn usage_cost_micro(usage: &Usage) -> i64 {
+    return usage.cost_micro;
+}
+
+// ----------------------------------------------------------------
+// tests — mock transport fixtures only; no network, no real key.
+// The sentinel key below is fake and exists to prove redaction.
+// ----------------------------------------------------------------
+
+fn test_client(format: i32) -> Client {
+    return new_client(format, "https://gateway.example/v1/", "sk-test-SENTINEL-12345");
+}
+
+fn tool_request() -> Request {
+    let mut req = new_request("test-model");
+    set_system(&mut req, "You are FerBot.");
+    add_user(&mut req, "weather in Saigon?");
+    add_tool(
+        &mut req,
+        "get_weather",
+        "Get weather for a city",
+        "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+    );
+    return req;
+}
+
+#[test]
+fn openai_encode_basic() {
+    let client = test_client(FORMAT_OPENAI);
+    let mut req = tool_request();
+    req.temperature_milli = 700;
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(wire.url, "https://gateway.example/v1/chat/completions");
+    assert!(wire.body.contains("\"model\":\"test-model\""));
+    assert!(wire.body.contains("{\"role\":\"system\",\"content\":\"You are FerBot.\"}"));
+    assert!(wire.body.contains("{\"role\":\"user\",\"content\":\"weather in Saigon?\"}"));
+    assert!(wire.body.contains("\"type\":\"function\""));
+    assert!(wire.body.contains("\"name\":\"get_weather\""));
+    assert!(wire.body.contains("\"temperature\":0.7"));
+    assert!(!wire.body.contains("max_tokens"));
+    assert_eq!(wire.header_names[0], "Authorization");
+    assert_eq!(wire.header_values[0], "Bearer sk-test-SENTINEL-12345");
+}
+
+#[test]
+fn openai_encode_tool_round_trip() {
+    let client = test_client(FORMAT_OPENAI);
+    let mut req = tool_request();
+    add_assistant_tool_call(&mut req, "call_1", "get_weather", "{\"city\":\"Saigon\"}");
+    add_assistant_tool_call(&mut req, "call_2", "get_weather", "{\"city\":\"Hanoi\"}");
+    add_tool_result(&mut req, "call_1", "sunny 33C");
+    add_tool_result(&mut req, "call_2", "rainy 24C");
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    // both calls grouped into one assistant message
+    assert!(wire.body.contains("\"tool_calls\":[{\"id\":\"call_1\""));
+    assert!(wire.body.contains("\"arguments\":\"{\\\"city\\\":\\\"Saigon\\\"}\""));
+    assert!(
+        wire.body.contains(
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"sunny 33C\"}",
+        ),
+    );
+    let body_text = wire.body.clone();
+    assert!(valid_json(&body_text));
+}
+
+#[test]
+fn anthropic_encode_basic() {
+    let client = test_client(FORMAT_ANTHROPIC);
+    let req = tool_request();
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(wire.url, "https://gateway.example/v1/messages");
+    assert!(wire.body.contains("\"system\":\"You are FerBot.\""));
+    assert!(wire.body.contains("\"max_tokens\":1024")); // required, defaulted
+    assert!(wire.body.contains("\"input_schema\":{\"type\":\"object\""));
+    assert_eq!(wire.header_names[0], "x-api-key");
+    assert_eq!(wire.header_values[1], "2023-06-01");
+    let body_text = wire.body.clone();
+    assert!(valid_json(&body_text));
+}
+
+#[test]
+fn anthropic_encode_tool_round_trip() {
+    let client = test_client(FORMAT_ANTHROPIC);
+    let mut req = tool_request();
+    req.max_tokens = 512;
+    add_assistant_tool_call(&mut req, "toolu_1", "get_weather", "{\"city\":\"Saigon\"}");
+    add_tool_result(&mut req, "toolu_1", "sunny 33C");
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert!(wire.body.contains("\"max_tokens\":512"));
+    assert!(
+        wire.body.contains(
+            "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Saigon\"}}",
+        ),
+    );
+    assert!(
+        wire.body.contains(
+            "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"sunny 33C\"}",
+        ),
+    );
+    let body_text = wire.body.clone();
+    assert!(valid_json(&body_text));
+}
+
+#[test]
+fn encode_rejects_invalid_schema() {
+    let client = test_client(FORMAT_OPENAI);
+    let mut req = new_request("m");
+    add_user(&mut req, "hi");
+    add_tool(&mut req, "broken", "nope", "{not json");
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.contains("invalid JSON schema")),
+    }
+}
+
+#[test]
+fn openai_decode_text_and_usage() {
+    let body = "{\"id\":\"chatcmpl-1\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello Dat\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"total_tokens\":14}}";
+    let mut resp = new_response();
+    match decode_response(FORMAT_OPENAI, 200, body, "k", &mut resp) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(resp.text, "Hello Dat");
+    assert_eq!(resp.finish_reason, "stop");
+    assert_eq!(resp.input_tokens, 11);
+    assert_eq!(resp.output_tokens, 3);
+    assert_eq!(resp.tool_ids.len(), 0);
+}
+
+#[test]
+fn openai_decode_tool_calls() {
+    let body = "{\"model\":\"test-model\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Saigon\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":9}}";
+    let mut resp = new_response();
+    match decode_response(FORMAT_OPENAI, 200, body, "k", &mut resp) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.tool_ids.len(), 1);
+    assert_eq!(&resp.tool_ids[0], "call_1");
+    assert_eq!(&resp.tool_names[0], "get_weather");
+    assert_eq!(&resp.tool_args[0], "{\"city\":\"Saigon\"}");
+}
+
+#[test]
+fn anthropic_decode_text_tool_and_usage() {
+    let body = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test-model\",\"content\":[{\"type\":\"text\",\"text\":\"Checking.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Saigon\",\"units\":\"c\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":25,\"output_tokens\":12}}";
+    let mut resp = new_response();
+    match decode_response(FORMAT_ANTHROPIC, 200, body, "k", &mut resp) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(resp.text, "Checking.");
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.input_tokens, 25);
+    assert_eq!(resp.output_tokens, 12);
+    assert_eq!(&resp.tool_names[0], "get_weather");
+    assert!(resp.tool_args[0].contains("\"city\":\"Saigon\""));
+    assert!(valid_json(&resp.tool_args[0]));
+}
+
+#[test]
+fn openai_stream_text_usage_done() {
+    let body = "data: {\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+    let mut ev = new_events();
+    decode_stream(FORMAT_OPENAI, body, "k", &mut ev);
+    let mut resp = new_response();
+    events_to_response(&ev, &mut resp);
+    assert_eq!(resp.text, "Hello");
+    assert_eq!(resp.finish_reason, "stop");
+    assert_eq!(resp.input_tokens, 11);
+    assert_eq!(resp.output_tokens, 2);
+    assert_eq!(ev.kinds[ev.kinds.len() - 1], EVENT_DONE);
+}
+
+#[test]
+fn openai_stream_tool_call_fragments() {
+    let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Saigon\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n";
+    let mut ev = new_events();
+    decode_stream(FORMAT_OPENAI, body, "k", &mut ev);
+    let mut resp = new_response();
+    events_to_response(&ev, &mut resp);
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.tool_ids.len(), 1);
+    assert_eq!(&resp.tool_ids[0], "call_1");
+    assert_eq!(&resp.tool_names[0], "get_weather");
+    assert_eq!(&resp.tool_args[0], "{\"city\":\"Saigon\"}");
+}
+
+#[test]
+fn anthropic_stream_text_tool_usage_done() {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Check\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ing.\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Saigon\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let mut ev = new_events();
+    decode_stream(FORMAT_ANTHROPIC, body, "k", &mut ev);
+    let mut resp = new_response();
+    events_to_response(&ev, &mut resp);
+    assert_eq!(resp.text, "Checking.");
+    assert_eq!(resp.finish_reason, "tool_calls");
+    assert_eq!(resp.input_tokens, 25);
+    assert_eq!(resp.output_tokens, 15);
+    assert_eq!(&resp.tool_ids[0], "toolu_1");
+    assert_eq!(&resp.tool_args[0], "{\"city\":\"Saigon\"}");
+    assert_eq!(ev.kinds[ev.kinds.len() - 1], EVENT_DONE);
+}
+
+#[test]
+fn sse_incremental_split_lines() {
+    let mut parser = new_sse_parser(FORMAT_OPENAI, "k");
+    let mut ev = new_events();
+    sse_feed(&mut parser, "data: {\"choices\":[{\"delta\":{\"content\":\"He", &mut ev);
+    assert_eq!(ev.kinds.len(), 0); // partial line held
+    sse_feed(&mut parser, "llo\"},\"finish_reason\":null}]}\n\ndata: [DO", &mut ev);
+    sse_feed(&mut parser, "NE]\n", &mut ev);
+    sse_finish(&mut parser, &mut ev);
+    let mut resp = new_response();
+    events_to_response(&ev, &mut resp);
+    assert_eq!(resp.text, "Hello");
+    assert_eq!(ev.kinds[ev.kinds.len() - 1], EVENT_DONE);
+}
+
+#[test]
+fn error_responses_both_formats() {
+    let mut resp = new_response();
+    let openai_err = "{\"error\":{\"message\":\"invalid api key\",\"type\":\"invalid_request_error\"}}";
+    match decode_response(FORMAT_OPENAI, 401, openai_err, "sk-unused", &mut resp) {
+        Ok(()) => assert!(false),
+        Err(e) => {
+            assert!(e.contains("401"));
+            assert!(e.contains("invalid api key"));
+        },
+    }
+    let anthropic_err = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"too many requests\"}}";
+    match decode_response(FORMAT_ANTHROPIC, 429, anthropic_err, "sk-unused", &mut resp) {
+        Ok(()) => assert!(false),
+        Err(e) => {
+            assert!(e.contains("429"));
+            assert!(e.contains("too many requests"));
+        },
+    }
+}
+
+#[test]
+fn stream_error_event() {
+    let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n";
+    let mut ev = new_events();
+    decode_stream(FORMAT_ANTHROPIC, body, "k", &mut ev);
+    assert_eq!(ev.kinds.len(), 1);
+    assert_eq!(ev.kinds[0], EVENT_ERROR);
+    assert_eq!(&ev.texts[0], "overloaded");
+}
+
+#[test]
+fn redaction_key_never_in_logs_or_errors() {
+    let client = test_client(FORMAT_OPENAI);
+    let key = "sk-test-SENTINEL-12345";
+    // debug strings
+    assert!(!client_debug(&client).contains(key));
+    let req = tool_request();
+    let mut wire = new_wire_request();
+    match encode_request(&client, &req, &mut wire) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    let debug = wire_debug(&wire, key);
+    assert!(!debug.contains(key));
+    assert!(debug.contains("Authorization: ***"));
+    // log line
+    let line = call_log_line(&client, "test-model", 100, 50, 1234);
+    assert!(!line.contains(key));
+    // provider echoing the key back in an error body
+    let mut resp = new_response();
+    let echo = "{\"error\":{\"message\":\"bad key sk-test-SENTINEL-12345 rejected\"}}";
+    match decode_response(FORMAT_OPENAI, 401, echo, key, &mut resp) {
+        Ok(()) => assert!(false),
+        Err(e) => {
+            assert!(!e.contains(key));
+            assert!(e.contains("***"));
+        },
+    }
+    // transport failure mentioning the key / a Bearer token
+    let mut transport = mock_error_transport("dial failed for Bearer sk-test-SENTINEL-12345");
+    let prices = default_price_table();
+    let mut usage = new_usage();
+    match chat(&client, &mut transport, &req, &prices, &mut usage, &mut resp) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(!e.contains(key)),
+    }
+    // redact() itself: exact secret + unknown Bearer tokens
+    let cleaned = redact("a sk-test-SENTINEL-12345 b Bearer other-token-9 c", key);
+    assert!(!cleaned.contains(key));
+    assert!(!cleaned.contains("other-token-9"));
+    assert!(cleaned.contains("Bearer ***"));
+}
+
+#[test]
+fn cost_and_usage_accounting() {
+    let mut prices = new_price_table();
+    set_price(&mut prices, "test-model", 3000000, 15000000); // $3 / $15 per 1M
+    assert!(price_known(&prices, "test-model"));
+    assert!(!price_known(&prices, "unknown-model"));
+    // 1000 in + 500 out = $0.003 + $0.0075 = $0.0105 = 10500 micro
+    assert_eq!(cost_micro(&prices, "test-model", 1000, 500), 10500);
+    assert_eq!(cost_micro(&prices, "unknown-model", 1000, 500), 0);
+    let mut usage = new_usage();
+    let first = usage_add(&mut usage, &prices, "test-model", 1000, 500);
+    let second = usage_add(&mut usage, &prices, "test-model", 1000, 500);
+    assert_eq!(first + second, 21000);
+    assert_eq!(usage.input_tokens, 2000);
+    assert_eq!(usage.output_tokens, 1000);
+    assert_eq!(usage.requests, 2);
+    assert_eq!(usage.cost_micro, 21000);
+    assert_eq!(format_micro(21000), "$0.021000");
+    assert_eq!(format_micro(1234567), "$1.234567");
+    // repricing replaces, does not duplicate
+    set_price(&mut prices, "test-model", 1000000, 1000000);
+    assert_eq!(cost_micro(&prices, "test-model", 1000000, 0), 1000000);
+}
+
+#[test]
+fn chat_end_to_end_mock_openai() {
+    let client = test_client(FORMAT_OPENAI);
+    let body = "{\"model\":\"test-model\",\"choices\":[{\"message\":{\"content\":\"sunny\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}";
+    let mut transport = mock_transport(200, body);
+    let mut prices = new_price_table();
+    set_price(&mut prices, "test-model", 3000000, 15000000);
+    let mut usage = new_usage();
+    let req = tool_request();
+    let mut resp = new_response();
+    match chat(&client, &mut transport, &req, &prices, &mut usage, &mut resp) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(resp.text, "sunny");
+    assert_eq!(usage.cost_micro, 10500);
+    assert_eq!(transport.calls, 1);
+    assert_eq!(transport.last_url, "https://gateway.example/v1/chat/completions");
+    assert_eq!(
+        transport_last_header(&transport, "authorization"),
+        "Bearer sk-test-SENTINEL-12345",
+    );
+}
+
+#[test]
+fn chat_stream_end_to_end_mock_anthropic() {
+    let client = test_client(FORMAT_ANTHROPIC);
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n";
+    let mut transport = mock_transport(200, body);
+    let prices = default_price_table();
+    let mut usage = new_usage();
+    let mut req = tool_request();
+    req.stream = true;
+    let mut ev = new_events();
+    match chat_stream(&client, &mut transport, &req, &prices, &mut usage, &mut ev) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert!(transport.last_body.contains("\"stream\":true"));
+    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.output_tokens, 4);
+    assert_eq!(usage.requests, 1);
+}
+
+#[test]
+fn router_and_cost_cap() {
+    let mut router = new_router();
+    route_add(&mut router, "service", FORMAT_OPENAI, "cheap-model", 10000);
+    route_add(&mut router, "coding", FORMAT_ANTHROPIC, "strong-model", 0);
+    assert_eq!(route_model(&router, "service"), "cheap-model");
+    assert_eq!(route_format(&router, "coding"), FORMAT_ANTHROPIC);
+    assert_eq!(route_model(&router, "nope"), "");
+    match check_cap(&router, "nope", 0) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.contains("no route")),
+    }
+    match check_cap(&router, "service", 10000) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    record_spend(&mut router, "service", 9000);
+    assert_eq!(route_spent(&router, "service"), 9000);
+    match check_cap(&router, "service", 2000) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.contains("cost cap exceeded")),
+    }
+    // uncapped context never trips
+    record_spend(&mut router, "coding", 999999999);
+    match check_cap(&router, "coding", 999999999) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+}
+
+#[test]
+fn chat_routed_records_spend_and_blocks_at_cap() {
+    let client = test_client(FORMAT_OPENAI);
+    let mut router = new_router();
+    route_add(&mut router, "service", FORMAT_OPENAI, "test-model", 10500);
+    let body = "{\"model\":\"test-model\",\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}";
+    let mut transport = mock_transport(200, body);
+    let mut prices = new_price_table();
+    set_price(&mut prices, "test-model", 3000000, 15000000);
+    let mut usage = new_usage();
+    let mut req = new_request("ignored-model");
+    add_user(&mut req, "hi");
+    let mut resp = new_response();
+    match chat_routed(
+        &client,
+        &mut router,
+        "service",
+        &mut transport,
+        &mut req,
+        &prices,
+        &mut usage,
+        &mut resp,
+    ) {
+        Ok(()) => {} Err(e) => assert!(false, "{}", e),
+    }
+    assert_eq!(req.model, "test-model"); // router overrode the model
+    assert_eq!(route_spent(&router, "service"), 10500);
+    assert_eq!(transport.calls, 1);
+    // at cap: next call is refused before any transport use
+    match chat_routed(
+        &client,
+        &mut router,
+        "service",
+        &mut transport,
+        &mut req,
+        &prices,
+        &mut usage,
+        &mut resp,
+    ) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.contains("cost cap exceeded")),
+    }
+    assert_eq!(transport.calls, 1);
+    // format mismatch is an error, not a silent reroute
+    route_add(&mut router, "coding", FORMAT_ANTHROPIC, "strong-model", 0);
+    match chat_routed(
+        &client,
+        &mut router,
+        "coding",
+        &mut transport,
+        &mut req,
+        &prices,
+        &mut usage,
+        &mut resp,
+    ) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.contains("routes to anthropic")),
+    }
+}
+
+#[test]
+fn http_transport_refuses_https() {
+    let client = test_client(FORMAT_OPENAI);
+    let mut transport = http_transport();
+    let prices = default_price_table();
+    let mut usage = new_usage();
+    let req = tool_request();
+    let mut resp = new_response();
+    match chat(&client, &mut transport, &req, &prices, &mut usage, &mut resp) {
+        Ok(()) => assert!(false),
+        Err(e) => {
+            assert!(e.contains("https-client"));
+            assert!(!e.contains("sk-test-SENTINEL-12345"));
+        },
+    }
+}
+
+#[test]
+fn chunked_body_decoding() {
+    let raw = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    match decode_chunked(raw) {
+        Ok(text) => assert_eq!(text, "hello world"),
+        Err(e) => assert!(false, "{}", e),
+    }
+    match decode_chunked("zz\r\nhello") {
+        Ok(_) => assert!(false),
+        Err(_) => {},
+    }
+}

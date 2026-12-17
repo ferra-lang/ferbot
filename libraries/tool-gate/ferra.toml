@@ -1,0 +1,13 @@
+[package]
+name = "tool-gate"
+version = "0.1.0"
+edition = "1"
+
+# json is used only for audit-entry string escaping. Path dep into the
+# local ecosystem checkout; switch to a git dep
+# (https://github.com/ferra-lang/json.git, branch main) when this
+# library moves to its own repository.
+[dependencies]
+json = { path = "../../../ferra-ecosystem/json" }
+
+[lib]

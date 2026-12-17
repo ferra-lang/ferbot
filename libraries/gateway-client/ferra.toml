@@ -1,0 +1,9 @@
+[package]
+name = "gateway-client"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+json = { path = "../../../ferra-ecosystem/json" }
+
+[lib]

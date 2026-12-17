@@ -1,0 +1,81 @@
+// tool-gate demo: one script, per-segment verdicts, plus the
+// pipeline answering for root/publish under bypass.
+fn show(script: &str, d: &tool_gate::ShellDecision) {
+    println!("$ {}", script);
+    println!(
+        "  overall: {} ({})",
+        tool_gate::verdict_name(tool_gate::shell_decision_verdict(d)),
+        tool_gate::shell_decision_reason(d),
+    );
+    let mut i = 0;
+    while i < tool_gate::shell_decision_segment_count(d) {
+        println!(
+            "  [{}] {} -> {}: {}",
+            i,
+            tool_gate::shell_segment_command_in(d, i),
+            tool_gate::verdict_name(tool_gate::shell_segment_verdict_at(d, i)),
+            tool_gate::shell_segment_reason_at(d, i),
+        );
+        i += 1;
+    }
+}
+
+fn main() {
+    let scope = tool_gate::scope_new();
+    let mut rules = tool_gate::rules_new();
+    tool_gate::add_rule(&mut rules, "shell", "rm", tool_gate::Verdict::Deny, "system");
+    let grants = tool_gate::grants_new();
+    let hooks = tool_gate::hooks_new();
+
+    let ask = tool_gate::policy(tool_gate::Mode::Ask);
+    show(
+        "ls && rm -rf /",
+        &tool_gate::authorize_shell(&ask, &scope, &rules, &grants, &hooks, "ls && rm -rf /"),
+    );
+    show(
+        "git status | head -5",
+        &tool_gate::authorize_shell(&ask, &scope, &rules, &grants, &hooks, "git status | head -5"),
+    );
+    show(
+        "echo $(date)",
+        &tool_gate::authorize_shell(&ask, &scope, &rules, &grants, &hooks, "echo $(date)"),
+    );
+
+    let bypass = tool_gate::policy(tool_gate::Mode::Bypass);
+    let empty_rules = tool_gate::rules_new();
+    show(
+        "sudo systemctl restart httpd",
+        &tool_gate::authorize_shell(
+            &bypass,
+            &scope,
+            &empty_rules,
+            &grants,
+            &hooks,
+            "sudo systemctl restart httpd",
+        ),
+    );
+    show(
+        "git push origin main",
+        &tool_gate::authorize_shell(
+            &bypass,
+            &scope,
+            &empty_rules,
+            &grants,
+            &hooks,
+            "git push origin main",
+        ),
+    );
+
+    let plan = tool_gate::policy_plan("PLAN.md");
+    show(
+        "ls && rm -rf build",
+        &tool_gate::authorize_shell(
+            &plan,
+            &scope,
+            &empty_rules,
+            &grants,
+            &hooks,
+            "ls && rm -rf build",
+        ),
+    );
+}

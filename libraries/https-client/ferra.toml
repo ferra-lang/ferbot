@@ -1,0 +1,19 @@
+[package]
+name = "https-client"
+version = "0.1.0"
+edition = "1"
+
+# Local-build dependency shape (same pattern as FerBrowser):
+# `tls` is a sibling path dep into the ecosystem checkout, and
+# `dns` must stay a git dep because `tls` already depends on
+# git `dns` and Ferra rejects the same package from two
+# different sources. When this library gets its own repo,
+# convert `tls` to
+#   tls = { git = "https://github.com/ferra-lang/tls.git", branch = "main" }
+# (and keep `dns` as the identical git dep) once the tls
+# ALPN/SNI build is the one published on that branch.
+[dependencies]
+tls = { path = "../../../ferra-ecosystem/tls" }
+dns = { git = "https://github.com/ferra-lang/dns.git", branch = "main" }
+
+[lib]
